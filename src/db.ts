@@ -867,9 +867,11 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
   );
   const openBugs = open.length;
   const openBugFiles = [...new Set(open.map((f) => f.file))].sort();
-  // Of those, the ones the LATEST round of the run never read — it cannot have verified them.
+  // Of those, the ones the latest round that REVIEWED never read — it cannot have verified
+  // them. A failed row reviewed nothing, so it neither clears nor sets the guard.
+  const lastReviewed = [...run].reverse().find((r) => !r.failed);
   let lastUnread: string[] = [];
-  try { lastUnread = JSON.parse(run[run.length - 1]?.not_shown ?? '[]'); } catch { /* unreadable ⇒ none known */ }
+  try { lastUnread = JSON.parse(lastReviewed?.not_shown ?? '[]'); } catch { /* unreadable ⇒ none known */ }
   const openUnreadFiles = openBugFiles.filter((f) => lastUnread.includes(f));
   const judging = (i: number) => {
     const r = run[i];

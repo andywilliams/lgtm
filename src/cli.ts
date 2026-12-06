@@ -1050,6 +1050,7 @@ async function runReview(options: RunOptions): Promise<void> {
     filesReviewed: () => changedFilesOf().length, harshness, comments: [], decided,
     branch: local ? undefined : pr.headRef, scope, overrideReason, diffLines, modelChoice: attempted, failed: why,
     sessionId: sessionUsed.current?.id, fileShas, modelRole: modelRoleOf(attempted),
+    notShown: [...skippedPaths],
   });
   let result: Awaited<ReturnType<typeof review>>;
   let freshReason: string | undefined;

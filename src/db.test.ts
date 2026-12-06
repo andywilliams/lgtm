@@ -614,4 +614,8 @@ test('the skip list is stored, so every reader of the stopping rule sees an unre
   const s = getLoopSummary(repo, key); // what `lgtm rounds` and the budget refusal read
   assert.deepEqual(s.openUnreadFiles, ['gen/client.ts']);
   assert.equal(stopAdvice(2, s.lastBugRound, s.cleanRounds, s.lastRoundEmpty, s.openUnreadFiles).stop, false);
+
+  // A failed round after it reviewed nothing: it must not clear the guard.
+  logReview({ ...base, reviewedAt: '2026-12-06T13:00:00.000Z', diffSha: 'c', failed: true });
+  assert.deepEqual(getLoopSummary(repo, key).openUnreadFiles, ['gen/client.ts']);
 });
