@@ -1,5 +1,16 @@
 import { execSync } from 'child_process';
+import type { ExecSyncOptionsWithStringEncoding } from 'child_process';
+import { MAX_FETCH_BYTES } from './diffScope.js';
 import type { PRDetails, ExistingComment, ExistingReviewComment } from './types.js';
+
+/**
+ * Buffer for gh's stdout. Node's default is 1 MB, which a single re-recorded fixture
+ * exceeds (block-site #134, 7.6 MB → ENOBUFS). It is MAX_FETCH_BYTES, the value git.ts
+ * uses too, so PR mode and --local fetch the same size of change. What part of a fetched
+ * diff a review then reads is diffScope.ts's decision, never a silent slice.
+ */
+export const GH_MAX_BUFFER = MAX_FETCH_BYTES;
+export const GH_EXEC_OPTIONS: ExecSyncOptionsWithStringEncoding = { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: GH_MAX_BUFFER };
 
 /**
  * Translate a raw `gh` failure into an actionable message.
@@ -12,6 +23,21 @@ import type { PRDetails, ExistingComment, ExistingReviewComment } from './types.
  * original "GitHub CLI error: …" wrapping, with the command kept for debugging.
  */
 export function friendlyGhError(rawMessage: string, repo: string | undefined, cmd: string): string {
+  // Output bigger than the buffer: say so with the size, instead of Node's bare ENOBUFS.
+  if (/ENOBUFS|maxBuffer/i.test(rawMessage)) {
+    return (
+      `gh output exceeded lgtm's ${GH_MAX_BUFFER / (1024 * 1024)} MB buffer.\n` +
+      'Fix: split the PR — a change this size is past what one review can read anyway.\n' +
+      `Command: ${cmd}`
+    );
+  }
+  // GitHub itself refuses to render very large diffs (HTTP 406, 300 files / 20,000 lines).
+  if (/diff exceeded the maximum|HTTP 406/i.test(rawMessage)) {
+    return (
+      `GitHub will not serve this PR's diff — it is over GitHub's own size limit:\n${rawMessage.trim()}\n` +
+      'Fix: check out the branch and run `lgtm review --local --base <base branch>`, which diffs with git instead of the GitHub API.'
+    );
+  }
   const noRepoResolved = /not a git repository|no git remotes|none of the git remotes/i.test(rawMessage);
   if (!repo && noRepoResolved) {
     return (
@@ -31,7 +57,7 @@ function gh(args: string, repo?: string): string {
   const repoFlag = repo ? `-R ${repo}` : '';
   const cmd = `gh ${args} ${repoFlag}`.trim();
   try {
-    return execSync(cmd, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
+    return execSync(cmd, GH_EXEC_OPTIONS);
   } catch (error: any) {
     throw new Error(friendlyGhError(error?.message ?? String(error), repo, cmd));
   }
@@ -206,7 +232,7 @@ export function getFileContent(prNumber: number, filePath: string, repo?: string
     // Fetch file content from that branch
     const content = execSync(
       `gh api repos/${owner}/${repoName}/contents/${encodeURIComponent(filePath)}?ref=${headRefName} --jq '.content'`,
-      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      GH_EXEC_OPTIONS
     ).trim();
     
     // Content is base64 encoded
@@ -233,7 +259,7 @@ export function getPRComments(prNumber: number, repo?: string): ExistingComment[
   // --paginate with --jq outputs one JSON array per page; merge them
   const json = execSync(
     `gh api repos/${owner}/${repoName}/pulls/${prNumber}/comments --paginate --jq '[.[] | {id, node_id, path, line, original_line, body, user: .user.login, created_at, html_url}]'`,
-    { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 10 * 1024 * 1024 }
+    GH_EXEC_OPTIONS
   );
 
   if (!json.trim()) {

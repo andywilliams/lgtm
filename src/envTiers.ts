@@ -47,6 +47,7 @@ export const ENV_SURFACE: readonly EnvControl[] = [
   { name: 'LGTM_LATE_MODEL', group: 'call', help: 'model for late (round 4+) chill review rounds (default claude-sonnet-5; "off" = always the full model)' },
   { name: 'LGTM_SESSIONS', group: 'call', help: '"off" = every round is a one-off call (default: one Claude session per loop, resumed each round for the prompt cache)' },
   { name: 'LGTM_SIBLING_DIRS', group: 'other', help: 'colon-separated repos to also search for readers of what a diff writes (same as repeating --add-dir)' },
+  { name: 'LGTM_MAX_DIFF_CHARS', group: 'call', help: 'refuse (never cut) a diff larger than this after --exclude/.gitattributes skips (default 150000; --max-diff-chars wins)' },
   { name: 'LGTM_TIMEOUT_MS', group: 'call', help: 'how long one model call may take before lgtm gives up and says so (default 15 minutes)' },
   { name: 'LGTM_VERIFY_MODEL', group: 'call', help: 'model for the verifier pass that proves or drops each finding (default claude-sonnet-5; "off" = no verifier pass)' },
   { name: 'LGTM_VERIFY_MAX_BYTES', group: 'call', help: 'cap on the file windows the verifier is shown around each finding (default 60000)' },

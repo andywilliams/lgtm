@@ -559,3 +559,34 @@ test('a drop recorded on `disposition` by an earlier build moves onto its own co
   assert.equal(row.disposition, null, 'and disposition is handed back to the loop');
   assert.equal(getLoopSummary(repo, key).rounds[0].dropped, 1, 'the round still reads as one drop');
 });
+
+// DWLF-1046: a round that skipped a file whole (--exclude / .gitattributes) never read it, so
+// its silence about an earlier finding there is not a fix — otherwise excluding a file is a
+// way to mark its BUG `fixed` and end the loop.
+test('a finding on a file the round did not read stays open instead of reading as fixed', async () => {
+  const { logReview, logFindings, disposePreviousRound } = await import('./db.js');
+  const repo = 'loop/unread';
+  const key = 'pr:7';
+  const base = {
+    repo, prNumber: 7, filesReviewed: 2, contextFilesAdded: 0, contextReasons: '[]', tokenCount: 1000,
+    model: 'claude', usedContextExpansion: false, falseNegative: false, mode: 'pr' as const, roundKey: key, harshness: 'medium',
+  };
+  const c = (title: string, file: string) => ({ severity: 'BUG' as const, title, file, line: 1, body: '' });
+
+  const r1 = logReview({ ...base, reviewedAt: '2026-12-06T10:00:00.000Z', diffSha: 'a' });
+  logFindings(r1.id, repo, key, 1, [c('Null deref', 'src/a.ts'), c('Wrong sort key', 'gen/client.ts')]);
+
+  logReview({ ...base, reviewedAt: '2026-12-06T10:30:00.000Z', diffSha: 'b' });
+  assert.deepEqual(
+    disposePreviousRound(repo, key, 2, [], { harshness: 'medium', diffSha: 'b', notShown: ['gen/client.ts'] }),
+    { fixed: 1, dismissed: 0, carried: 0, suppressed: 0 },
+    'src/a.ts was read and the BUG is gone ⇒ fixed; gen/client.ts was never read ⇒ left open',
+  );
+
+  // The next round that DOES read it can settle it.
+  logReview({ ...base, reviewedAt: '2026-12-06T11:00:00.000Z', diffSha: 'c' });
+  assert.deepEqual(
+    disposePreviousRound(repo, key, 3, [], { harshness: 'medium', diffSha: 'c' }),
+    { fixed: 1, dismissed: 0, carried: 0, suppressed: 0 },
+  );
+});

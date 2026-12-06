@@ -601,6 +601,12 @@ export interface DisposeOptions {
    * last local round could never be settled and the PR loop would never read as clean.
    */
   branch?: string;
+  /**
+   * Files this round did NOT read — skipped whole by --exclude or .gitattributes (DWLF-1046).
+   * A round is silent about a file it was never shown, so an earlier finding there stays
+   * open: absence from an unread file is not a fix.
+   */
+  notShown?: string[];
 }
 
 /**
@@ -619,6 +625,7 @@ export function disposePreviousRound(
   options: DisposeOptions = {}
 ): DispositionSummary | null {
   const { decided = [], harshness: currentHarshness, diffSha, recovered, branch } = options;
+  const unread = new Set(options.notShown ?? []);
   const keys = roundKey.startsWith('pr:') && branch ? [roundKey, `local:${branch}`] : [roundKey];
   // A PR's first round still judges the branch's local rounds; only a loop with nothing before it has nothing to judge.
   if (recovered || (round <= 1 && keys.length === 1)) return null;
@@ -690,6 +697,7 @@ export function disposePreviousRound(
         disposition = 'dismissed';
         reason = dismissed;
       } else if (unchanged) continue; // absent on identical code: still open
+      else if (unread.has(f.file)) continue; // absent from a file this round never read: still open
       else {
         const silence = silenceMeans(f.severity, f.harshness, f.confidence);
         if (silence === 'open') continue;

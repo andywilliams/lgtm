@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import type { PRDetails } from './types.js';
 import { getRepoRoot } from './usage.js';
+import { MAX_FETCH_BYTES } from './diffScope.js';
 
 /**
  * Local review mode — source the review from the working tree instead of a GitHub PR.
@@ -17,7 +18,7 @@ import { getRepoRoot } from './usage.js';
  * literal argument. (String-interpolating these into a shell command would be injectable.)
  */
 
-const GIT_OPTS: ExecFileSyncOptionsWithStringEncoding = { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 50 * 1024 * 1024 };
+const GIT_OPTS: ExecFileSyncOptionsWithStringEncoding = { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: MAX_FETCH_BYTES };
 
 function git(args: string[]): string {
   try {
@@ -41,7 +42,7 @@ function gitAllowDiffExit(args: string[]): string {
   }
 }
 
-function refExists(ref: string): boolean {
+export function refExists(ref: string): boolean {
   try {
     execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], { stdio: ['pipe', 'pipe', 'pipe'] });
     return true;
@@ -78,7 +79,7 @@ export function detectDefaultBase(): string {
  * merge-base (rather than base's tip) gives PR-like semantics — it ignores commits that
  * landed on base after this branch started.
  */
-function mergeBase(base: string): string {
+export function mergeBase(base: string): string {
   if (!refExists(base)) {
     throw new Error(`Base ref not found: ${base}. Pass a valid --base <ref>.`);
   }

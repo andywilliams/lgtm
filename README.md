@@ -206,6 +206,7 @@ Because settings are not loaded, lgtm pins the model and effort itself:
 | `LGTM_TICKET_PREFIX` | `DWLF` | ref prefix to look for in a PR title or branch, e.g. `PROJ-14` |
 | `LGTM_CLAUDE_SETTING_SOURCES` | *(empty)* | set to `user` if your settings carry `apiKeyHelper`/`env` routing that must apply |
 | `LGTM_DB_PATH` | `~/.lgtm/reviews.db` | where the review log lives |
+| `LGTM_MAX_DIFF_CHARS` | `150000` | refuse (never cut) a diff larger than this after exclusions; `--max-diff-chars` wins |
 | `LGTM_TIMEOUT_MS` | 15 minutes | how long one model call may take before lgtm gives up and says why |
 | `LGTM_SESSIONS` | *(on)* | `off` = every round is a one-off call instead of resuming the loop's session |
 | `LGTM_SYSTEM_DIR` | — | where to look for `SYSTEM.md` when no charter points at one |
@@ -300,6 +301,18 @@ lgtm review 86 --no-readers                        # off for this run
 ```
 
 A reader in another repository is labelled as one this diff cannot have updated. If neither `rg` nor `grep` runs, or a named directory is missing, the review says so rather than reporting that nothing reads anything.
+
+### Big PRs: what a review reads, and what it says it read
+
+A review reads every file of the diff **whole** or not at all — it never reads the first part of a diff and calls it the whole. (Until DWLF-1046 every command cut the diff at 50,000 characters with only a marker the operator never saw; block-site #133, 663k chars, was reviewed on its first 50k.)
+
+- **Generated files skip themselves.** Paths the **base's** `.gitattributes` marks `linguist-generated` (or `=true`) or `-diff` (the `binary` macro included) are left out — read with `git check-attr --source` from the merge base (`--local`) or the PR's base branch, so a change cannot exempt its own files. Needs this checkout to be the reviewed repo and to have the base branch fetched; otherwise the coverage says why attributes were not read.
+- **`--exclude <glob>`** (repeatable) leaves more out: `--exclude 'fixtures/**' --exclude '*.snap'`. A pattern with no `/` matches the file name at any depth, like `.gitignore`; a leading `/` anchors to the repo root.
+- **Over budget is a refusal, not a cut.** If what is left is over `--max-diff-chars` (default 150,000, ~40k tokens; `LGTM_MAX_DIFF_CHARS`), the run stops before any model call, names the largest files and the levers, and logs no round. In `--agent`/`--auto` JSON: `success: false, errorCode: "diff_too_large"`.
+- **Every run states its coverage** — files read, files skipped and why, chars against the budget — as a header line (stderr in machine modes) and as `coverage` in the agent, auto, recheck and arch JSON.
+- **Absence from an unread file means nothing.** A loop round never marks an earlier finding on a skipped file `fixed` (it stays open), and `lgtm recheck` never resolves a comment on one (held back — `heldBack` in its JSON).
+
+Applies to `review`, `recheck`, `quiz` and `arch review`. `gh` output is read with the same 50 MB buffer `--local`'s git uses; GitHub's own refusal to render a very large diff is reported with the `--local` workaround.
 
 ### One session per loop — the prompt cache does the rest
 
