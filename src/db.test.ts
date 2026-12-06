@@ -590,3 +590,11 @@ test('a finding on a file the round did not read stays open instead of reading a
     { fixed: 1, dismissed: 0, carried: 0, suppressed: 0 },
   );
 });
+
+test('stopAdvice never says STOP while a BUG/SECURITY sits on a file the round did not read', async () => {
+  const { stopAdvice } = await import('./db.js');
+  assert.equal(stopAdvice(2, 1, 1, true).stop, true, 'control: an empty judging round stops');
+  const advice = stopAdvice(2, 1, 1, true, ['gen/client.ts']);
+  assert.equal(advice.stop, false);
+  assert.match(advice.reason, /did not read gen\/client\.ts/);
+});

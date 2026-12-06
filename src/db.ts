@@ -564,7 +564,15 @@ export interface StopAdvice {
  * could verify (and a re-run on the same diff would not count as a round anyway).
  * A re-run on the same diff or a salvaged round is never a clean round.
  */
-export function stopAdvice(round: number, lastBugRound: number | null, clean: number, lastRoundEmpty = false): StopAdvice {
+export function stopAdvice(round: number, lastBugRound: number | null, clean: number, lastRoundEmpty = false, openUnread: string[] = []): StopAdvice {
+  // A round that never read the file an open BUG/SECURITY is on cannot have verified it:
+  // its silence there is absence, not a clean bill (DWLF-1046). No STOP on that evidence.
+  if (openUnread.length > 0) {
+    return {
+      stop: false,
+      reason: `round ${round} did not read ${openUnread.length === 1 ? openUnread[0] : `${openUnread.length} files`} where a BUG/SECURITY is still open (${openUnread.join(', ')}) — review with ${openUnread.length === 1 ? 'it' : 'them'} in scope before stopping`,
+    };
+  }
   if (lastRoundEmpty && clean >= 1) {
     return { stop: true, reason: `round ${round} found nothing — stop; there is nothing left to verify` };
   }
@@ -765,6 +773,8 @@ export interface LoopSummary {
   lastDiffLines: number | null;
   /** BUG/SECURITY findings in the run not yet disposed — fixes no later round has verified. */
   openBugs: number;
+  /** The files those open BUG/SECURITY findings are on — so a round that skipped one cannot say STOP. */
+  openBugFiles: string[];
   totalCostUsd: number;
 }
 
@@ -789,8 +799,8 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
   const marks = keys.map(() => '?').join(', ');
   const reviews = roundsFor(db, repo, keys);
   const findings = db.prepare(
-    `SELECT round_key, round, severity, disposition, kind, confidence, verdict, dropped FROM findings WHERE repo = ? AND round_key IN (${marks})`
-  ).all(repo, ...keys) as { round_key: string; round: number; severity: Severity; disposition: Disposition | null; kind: string | null; confidence: string | null; verdict: string | null; dropped: number | null }[];
+    `SELECT round_key, round, severity, disposition, kind, confidence, verdict, dropped, file FROM findings WHERE repo = ? AND round_key IN (${marks})`
+  ).all(repo, ...keys) as { round_key: string; round: number; severity: Severity; disposition: Disposition | null; kind: string | null; confidence: string | null; verdict: string | null; dropped: number | null; file: string }[];
   const inRun = new Set<string>();
   db.close();
 
@@ -842,9 +852,11 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
   // judge (salvaged, or the same diff as the round before) is skipped, not counted.
   const run = runOf(reviews);
   for (const r of run) inRun.add(`${r.round_key}#${r.round}`);
-  const openBugs = findings.filter(
+  const open = findings.filter(
     (f) => inRun.has(`${f.round_key}#${f.round}`) && f.disposition === null && !f.dropped && (f.severity === 'BUG' || f.severity === 'SECURITY')
-  ).length;
+  );
+  const openBugs = open.length;
+  const openBugFiles = [...new Set(open.map((f) => f.file))].sort();
   const judging = (i: number) => {
     const r = run[i];
     if (r.failed || r.recovered) return false;
@@ -871,6 +883,7 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
     lastRoundEmpty,
     lastDiffLines: lastIdx >= 0 ? run[lastIdx].diff_lines : null,
     openBugs,
+    openBugFiles,
     totalCostUsd: rounds.reduce((s, r) => s + (r.costUsd ?? 0), 0),
   };
 }

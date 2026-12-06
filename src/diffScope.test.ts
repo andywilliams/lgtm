@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  attributeSkips, DEFAULT_MAX_DIFF_CHARS, DiffTooLargeError, formatCoverage, globToRegExp,
+  attributeSkips, DEFAULT_MAX_DIFF_CHARS, diffFailure, DiffTooLargeError, formatCoverage, globToRegExp,
   matchingExclude, notShown, partitionByCoverage, resolveMaxDiffChars, scopeDiff, splitDiff,
 } from './diffScope.js';
 
@@ -28,6 +28,11 @@ describe('splitDiff', () => {
   it('names a binary section (no ---/+++ lines) from its header, spaces included', () => {
     const bin = 'diff --git a/img/my logo.png b/img/my logo.png\nindex 1..2 100644\nBinary files a/img/my logo.png and b/img/my logo.png differ\n';
     assert.deepStrictEqual(splitDiff(bin).map((f) => f.path), ['img/my logo.png']);
+  });
+
+  it('never takes a removed `-- comment` line for the path of a deleted file', () => {
+    const del = 'diff --git a/db/001.sql b/db/001.sql\ndeleted file mode 100644\n--- a/db/001.sql\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- create table\n-CREATE TABLE t (id int);\n';
+    assert.deepStrictEqual(splitDiff(del).map((f) => f.path), ['db/001.sql']);
   });
 
   it("decodes git's quoted paths", () => {
@@ -175,6 +180,16 @@ describe('partitionByCoverage', () => {
     assert.deepStrictEqual(judged.map((c) => c.id), [1]);
     assert.deepStrictEqual(heldBack.map((c) => c.id), [2]);
     assert.deepStrictEqual([...notShown(r.coverage)], ['gen/b.ts']);
+  });
+});
+
+describe('diffFailure', () => {
+  it("carries lgtm's own refusal code and nothing else's", () => {
+    let refusal: unknown;
+    try { scopeDiff(section('a.ts', '+' + 'x'.repeat(200) + '\n'), { excludes: [], attributes: new Map(), maxChars: 10 }); } catch (e) { refusal = e; }
+    assert.strictEqual(diffFailure(refusal).errorCode, 'diff_too_large');
+    assert.ok(diffFailure(refusal).coverage);
+    assert.deepStrictEqual(diffFailure(Object.assign(new Error('nope'), { code: 'ENOENT' })), {});
   });
 });
 

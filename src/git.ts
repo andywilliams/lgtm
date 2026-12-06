@@ -96,10 +96,13 @@ export function mergeBase(base: string): string {
  * newly-created files too.
  */
 export function getLocalDiff(base: string): string {
-  let diff = git(['diff', mergeBase(base)]);
+  // Explicit a/ b/ prefixes: diff.mnemonicPrefix (c/ w/, 1/ 2/) or diff.noprefix in the
+  // operator's config would otherwise change every path diffScope parses out of the headers.
+  const prefixes = ['--src-prefix=a/', '--dst-prefix=b/'];
+  let diff = git(['diff', ...prefixes, mergeBase(base)]);
   for (const file of untrackedFiles()) {
     // --no-index against /dev/null renders the whole file as a new-file addition.
-    diff += '\n' + gitAllowDiffExit(['diff', '--no-index', '--', '/dev/null', file]);
+    diff += '\n' + gitAllowDiffExit(['diff', '--no-index', ...prefixes, '--', '/dev/null', file]);
   }
   return diff;
 }

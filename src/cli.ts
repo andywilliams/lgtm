@@ -33,7 +33,7 @@ import { formatReviewCommentBody, isDuplicateComment } from './comments.js';
 import { savePendingReview, loadPendingReview, deletePendingReview, listPendingReviews } from './cache.js';
 import type { Harshness, Severity, ReviewComment, ReviewResult, ExistingComment, ExistingReviewComment, DecidedFinding, ArchResult, ArchAuthority, ArchReversibility, PRDetails } from './types.js';
 import { renderEnvSurface } from './envTiers.js';
-import { attributeSkips, DEFAULT_MAX_DIFF_CHARS, formatCoverage, notShown, partitionByCoverage, resolveMaxDiffChars, scopeDiff, splitDiff, type DiffCoverage, type ScopedDiff } from './diffScope.js';
+import { readAttributes, diffFailure, DEFAULT_MAX_DIFF_CHARS, formatCoverage, notShown, partitionByCoverage, resolveMaxDiffChars, scopeDiff, splitDiff, type DiffCoverage, type ScopedDiff } from './diffScope.js';
 
 /**
  * Resolve which AI CLI to use: validate an explicit --ai choice, otherwise auto-detect
@@ -112,12 +112,12 @@ function scopeFetchedDiff(diff: string, repo: string | undefined, flags: DiffSco
   const maxChars = resolveMaxDiffChars(flags.maxDiffChars);
   const root = charterRepoRoot(repo);
   const source = root ? attributeSource(at) : null;
-  const attributes = root && source ? attributeSkips(splitDiff(diff).map((f) => f.path), root, source) : null;
+  const read = root && source ? readAttributes(splitDiff(diff).map((f) => f.path), root, source) : null;
   return scopeDiff(diff, {
     excludes: flags.exclude ?? [],
-    attributes,
+    attributes: read?.skips ?? null,
     attributesSource: source,
-    attributesNotRead: !root ? 'other-repo' : !source ? 'no-base' : 'check-attr-failed',
+    attributesNotRead: !root ? 'other-repo' : !source ? 'no-base' : (read?.failure ?? 'check-attr-failed'),
     maxChars,
   });
 }
@@ -331,7 +331,7 @@ program
     } catch (error: any) {
       if (agent) {
         try {
-          console.log(formatAgentResult({ success: false, error: error?.message ?? String(error), errorCode: error?.code, coverage: error?.coverage, summary: '', comments: [] }));
+          console.log(formatAgentResult({ success: false, error: error?.message ?? String(error), ...diffFailure(error), summary: '', comments: [] }));
         } catch {
           console.log(JSON.stringify({ success: false, mode: 'agent', error: String(error), summary: '', posted: false, commentsFound: 0, duplicates: 0, comments: [] }));
         }
@@ -340,7 +340,7 @@ program
         // can parse it via $(lgtm review ... --auto). Note: subprocess stderr (e.g. from
         // gh CLI) may still leak to stderr — consumers should use 2>/dev/null if needed.
         try {
-          console.log(formatAutoResult({ success: false, error: error?.message ?? String(error), errorCode: error?.code, coverage: error?.coverage, dryRun: options.dryRun ?? false, summary: '', commentsPosted: 0, duplicatesSkipped: 0, comments: [] }));
+          console.log(formatAutoResult({ success: false, error: error?.message ?? String(error), ...diffFailure(error), dryRun: options.dryRun ?? false, summary: '', commentsPosted: 0, duplicatesSkipped: 0, comments: [] }));
         } catch {
           // Fallback if formatAutoResult itself throws (e.g., unexpected error shape)
           console.log(JSON.stringify({ success: false, error: String(error), dryRun: false, commentsPosted: 0, duplicatesSkipped: 0, summary: '', comments: [] }));
@@ -755,7 +755,7 @@ function recordReviewMetrics(opts: {
       previous,
       lastBugRound: summary.lastBugRound,
       roundsSinceBug: summary.lastBugRound === null ? null : round - summary.lastBugRound,
-      advice: stopAdvice(round, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty),
+      advice: stopAdvice(round, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty, summary.openBugFiles.filter((f) => (unread ?? []).includes(f))),
       budget: { limit: ROUND_BUDGET, overrideReason: overrideReason ?? null },
       findingIds,
       model: modelChoice && ai === 'claude' ? { id: modelChoice.model ?? null, reason: modelChoice.reason } : null,
@@ -787,7 +787,8 @@ async function runReview(options: RunOptions): Promise<void> {
   // Data sourcing: --local reads the working tree via git; otherwise the GitHub PR.
   // Files the diff scope skipped are left out of every later context step too.
   const skippedPaths = new Set<string>();
-  const changedFilesOf = (): string[] => (local ? getLocalChangedFiles(base!) : getChangedFiles(prNumber, repo)).filter((f) => !skippedPaths.has(f));
+  const allChangedFilesOf = (): string[] => (local ? getLocalChangedFiles(base!) : getChangedFiles(prNumber, repo));
+  const changedFilesOf = (): string[] => allChangedFilesOf().filter((f) => !skippedPaths.has(f));
   const fileContentOf = (file: string): string | null => (local ? getLocalFileContent(file) : getFileContent(prNumber, file, repo));
 
   // Fetch details
@@ -899,7 +900,9 @@ async function runReview(options: RunOptions): Promise<void> {
       const repoRootForReaders = getRepoRoot();
       const { roots, missing } = searchRoots(repoRootForReaders, addDirs ?? []);
       for (const m of missing) console.error(chalk.yellow(`⚠  --add-dir/LGTM_SIBLING_DIRS names ${m}, which does not exist — its readers were NOT searched.`));
-      const changedAbs = changedFilesOf().map((f) => (f.startsWith('/') ? f : `${repoRootForReaders}/${f}`));
+      // EVERY changed file, skipped ones included: a regenerated client this diff updated is
+      // inside the change, not a reader elsewhere that was "not updated".
+      const changedAbs = allChangedFilesOf().map((f) => (f.startsWith('/') ? f : `${repoRootForReaders}/${f}`));
       const hits = findReaders(identifiers, roots, { changedFiles: changedAbs });
       readersContextStr = formatReadersContext(hits, repoRootForReaders);
       if (hits.length > 0) {
@@ -1490,7 +1493,7 @@ program
       });
     } catch (error: any) {
       if (auto) {
-        console.log(formatRecheckResult({ success: false, error: error?.message ?? String(error), errorCode: error?.code, coverage: error?.coverage, summary: '', dryRun: options.dryRun ?? false, stillValid: 0, resolved: 0, results: [] }));
+        console.log(formatRecheckResult({ success: false, error: error?.message ?? String(error), ...diffFailure(error), summary: '', dryRun: options.dryRun ?? false, stillValid: 0, resolved: 0, results: [] }));
       } else {
         console.error(chalk.red(`Error: ${error?.message ?? String(error)}`));
       }
@@ -2369,9 +2372,9 @@ arch
   .option('--max-diff-chars <n>', MAX_DIFF_HELP)
   .action(async (prNumberStr: string | undefined, options) => {
     const agent = options.agent;
-    function exitWithError(message: string, failure?: { code?: string; coverage?: DiffCoverage }): never {
+    function exitWithError(message: string, failure?: { errorCode?: string; coverage?: DiffCoverage }): never {
       if (agent) {
-        console.log(formatArchAgentResult({ success: false, error: message, errorCode: failure?.code, coverage: failure?.coverage }));
+        console.log(formatArchAgentResult({ success: false, error: message, ...failure }));
       } else {
         console.error(chalk.red(message));
       }
@@ -2429,7 +2432,7 @@ arch
         diffScope: { exclude: options.exclude, maxDiffChars: options.maxDiffChars },
       });
     } catch (error: any) {
-      exitWithError(error?.message ?? String(error), error);
+      exitWithError(error?.message ?? String(error), diffFailure(error));
     }
   });
 

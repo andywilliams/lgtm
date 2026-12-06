@@ -47,7 +47,7 @@ export interface SkippedPath {
 }
 
 /** Why .gitattributes was not consulted — typed, because a caller treats a guard and a failure differently. */
-export type AttributesNotRead = 'other-repo' | 'no-base' | 'check-attr-failed';
+export type AttributesNotRead = 'other-repo' | 'no-base' | 'git-too-old' | 'check-attr-failed';
 
 export interface DiffCoverage {
   /** Files whose diff the reviewer was given — all of each, never part. */
@@ -78,6 +78,15 @@ export class DiffTooLargeError extends Error {
   }
 }
 
+/**
+ * The machine-readable half of a failure — only for lgtm's OWN refusal. Node and library
+ * errors carry `code` too (ENOENT, SQLITE_BUSY); copying any `code` would mix their
+ * vocabulary into a field callers are told to switch on.
+ */
+export function diffFailure(error: unknown): { errorCode?: string; coverage?: DiffCoverage } {
+  return error instanceof DiffTooLargeError ? { errorCode: error.code, coverage: error.coverage } : {};
+}
+
 /** git's C-style quoting of unusual paths (`"a/caf\303\251"`): strip the quotes and decode the escapes. */
 function unquote(p: string): string {
   if (!p.startsWith('"')) return p;
@@ -96,10 +105,15 @@ function unquote(p: string): string {
 
 const stripSide = (p: string): string => unquote(p).replace(/^[ab]\//, '');
 
-/** The path a file section is about: the new side, else the old side for a deletion, else the header. */
+/**
+ * The path a file section is about: the new side, else the old side for a deletion, else the
+ * header. Only the extended header is read — it ends at the first hunk — because a removed
+ * line `-- a SQL comment` renders as `--- a SQL comment` and must never be taken for a path.
+ */
 function sectionPath(lines: string[]): string {
   let fromHeader = '';
   for (const line of lines) {
+    if (line.startsWith('@@') || line.startsWith('Binary files ')) break;
     if (line.startsWith('+++ ') && !line.startsWith('+++ /dev/null')) return stripSide(line.slice(4).replace(/\t.*$/, ''));
     if (line.startsWith('rename to ')) return unquote(line.slice('rename to '.length));
     if (line.startsWith('--- ') && !line.startsWith('--- /dev/null')) fromHeader = stripSide(line.slice(4).replace(/\t.*$/, ''));
@@ -174,14 +188,20 @@ export function matchingExclude(path: string, globs: string[]): string | null {
  * the caller reports that rather than implying "none marked".
  */
 export function attributeSkips(paths: string[], repoRoot: string, source: string): Map<string, Exclude<SkipKind, 'exclude'>> | null {
-  if (paths.length === 0) return new Map();
+  return readAttributes(paths, repoRoot, source).skips;
+}
+
+/** attributeSkips, plus why it could not ask: `--source` arrived in git 2.40, and Apple's git has long been 2.39. */
+export function readAttributes(paths: string[], repoRoot: string, source: string): { skips: Map<string, Exclude<SkipKind, 'exclude'>> | null; failure: AttributesNotRead | null } {
+  if (paths.length === 0) return { skips: new Map(), failure: null };
   let out: string;
   try {
     out = execFileSync('git', ['check-attr', '-z', '--stdin', `--source=${source}`, 'linguist-generated', 'diff'], {
       cwd: repoRoot, input: paths.join('\0'), encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: MAX_FETCH_BYTES,
     });
-  } catch {
-    return null;
+  } catch (e: any) {
+    const stderr = String(e?.stderr ?? '');
+    return { skips: null, failure: /unknown option|usage: git check-attr/i.test(stderr) ? 'git-too-old' : 'check-attr-failed' };
   }
   const skips = new Map<string, Exclude<SkipKind, 'exclude'>>();
   const f = out.split('\0');
@@ -190,7 +210,7 @@ export function attributeSkips(paths: string[], repoRoot: string, source: string
     if (attr === 'linguist-generated' && (value === 'set' || value === 'true')) skips.set(path, 'linguist-generated');
     else if (attr === 'diff' && value === 'unset' && !skips.has(path)) skips.set(path, '-diff');
   }
-  return skips;
+  return { skips, failure: null };
 }
 
 /** `--max-diff-chars`, else `LGTM_MAX_DIFF_CHARS`, else the default. A bad value is an error, never a silent default. */
@@ -261,6 +281,7 @@ export function scopeDiff(
 const NOT_READ_TEXT: Record<AttributesNotRead, string> = {
   'other-repo': '--repo names a repository this checkout is not',
   'no-base': "the base branch is not in this checkout (fetch it to let the base's .gitattributes skip generated files)",
+  'git-too-old': 'this git has no `check-attr --source` (needs git 2.40+; `git --version`), so generated files are not skipped — use --exclude',
   'check-attr-failed': 'git check-attr could not be run',
 };
 
