@@ -458,7 +458,7 @@ function applyLoopMemory(opts: {
   // The budget counts the whole loop — the branch's local rounds and the PR's — since
   // its last 7-day gap; a PR round is not a fresh start after eight local ones.
   if (summary.budgetUsed >= ROUND_BUDGET && !overrideReason) {
-    const advice = stopAdvice(summary.budgetUsed, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty);
+    const advice = stopAdvice(summary.budgetUsed, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty, summary.openUnreadFiles);
     exitWithError(
       `This would be round ${summary.budgetUsed + 1} of the loop behind ${roundKey} (${summary.budgetUsed} used of the ${ROUND_BUDGET}-round budget; ${advice.reason}). ` +
         `File what is left as follow-ups, or rerun with --override "<why this loop must continue>". See: lgtm rounds ${local ? '--local' : prNumber}`
@@ -740,6 +740,7 @@ function recordReviewMetrics(opts: {
         failed: verify.failed,
       },
       ticket: ticket && ticket.ref !== null ? ticket : undefined,
+      notShown: unread,
     });
     const round = allocated ?? 1;
     if (failed) return { tokenEstimate, usage, loop: null };
@@ -755,7 +756,7 @@ function recordReviewMetrics(opts: {
       previous,
       lastBugRound: summary.lastBugRound,
       roundsSinceBug: summary.lastBugRound === null ? null : round - summary.lastBugRound,
-      advice: stopAdvice(round, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty, summary.openBugFiles.filter((f) => (unread ?? []).includes(f))),
+      advice: stopAdvice(round, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty, summary.openUnreadFiles),
       budget: { limit: ROUND_BUDGET, overrideReason: overrideReason ?? null },
       findingIds,
       model: modelChoice && ai === 'claude' ? { id: modelChoice.model ?? null, reason: modelChoice.reason } : null,
@@ -902,7 +903,9 @@ async function runReview(options: RunOptions): Promise<void> {
       for (const m of missing) console.error(chalk.yellow(`⚠  --add-dir/LGTM_SIBLING_DIRS names ${m}, which does not exist — its readers were NOT searched.`));
       // EVERY changed file, skipped ones included: a regenerated client this diff updated is
       // inside the change, not a reader elsewhere that was "not updated".
-      const changedAbs = allChangedFilesOf().map((f) => (f.startsWith('/') ? f : `${repoRootForReaders}/${f}`));
+      // The diff's own paths join the API list, which gh caps on big PRs.
+      const changedAll = new Set([...allChangedFilesOf(), ...scoped.files, ...notShown(scoped.coverage)]);
+      const changedAbs = [...changedAll].map((f) => (f.startsWith('/') ? f : `${repoRootForReaders}/${f}`));
       const hits = findReaders(identifiers, roots, { changedFiles: changedAbs });
       readersContextStr = formatReadersContext(hits, repoRootForReaders);
       if (hits.length > 0) {
@@ -1998,7 +2001,7 @@ program
       console.log(chalk.yellow(`⚠  round ${r.round}: the verifier ran and could not answer (${r.verifyFailed}) — its findings are unchecked, not clean`));
     }
     if (last > 0) {
-      const advice = stopAdvice(last, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty);
+      const advice = stopAdvice(last, summary.lastBugRound, summary.cleanRounds, summary.lastRoundEmpty, summary.openUnreadFiles);
       console.log(advice.stop ? chalk.yellow(`🛑 ${advice.reason}`) : `↻ ${advice.reason}`);
       console.log(`Budget: ${summary.budgetUsed} of ${ROUND_BUDGET} rounds used in the current loop${summary.budgetUsed >= ROUND_BUDGET ? ' — the next needs --override "<reason>"' : ''}.`);
     }

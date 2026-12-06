@@ -598,3 +598,20 @@ test('stopAdvice never says STOP while a BUG/SECURITY sits on a file the round d
   assert.equal(advice.stop, false);
   assert.match(advice.reason, /did not read gen\/client\.ts/);
 });
+
+test('the skip list is stored, so every reader of the stopping rule sees an unread open BUG', async () => {
+  const { logReview, logFindings, getLoopSummary, stopAdvice } = await import('./db.js');
+  const repo = 'loop/unread-stored';
+  const key = 'pr:8';
+  const base = {
+    repo, prNumber: 8, filesReviewed: 1, contextFilesAdded: 0, contextReasons: '[]', tokenCount: 1000,
+    model: 'claude', usedContextExpansion: false, falseNegative: false, mode: 'pr' as const, roundKey: key, harshness: 'medium',
+  };
+  const r1 = logReview({ ...base, reviewedAt: '2026-12-06T12:00:00.000Z', diffSha: 'a' });
+  logFindings(r1.id, repo, key, 1, [{ severity: 'BUG', title: 'Wrong sort key', file: 'gen/client.ts', line: 1, body: '' }]);
+  logReview({ ...base, reviewedAt: '2026-12-06T12:30:00.000Z', diffSha: 'b', notShown: ['gen/client.ts'] });
+
+  const s = getLoopSummary(repo, key); // what `lgtm rounds` and the budget refusal read
+  assert.deepEqual(s.openUnreadFiles, ['gen/client.ts']);
+  assert.equal(stopAdvice(2, s.lastBugRound, s.cleanRounds, s.lastRoundEmpty, s.openUnreadFiles).stop, false);
+});
