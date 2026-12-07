@@ -27,7 +27,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { takeUsage, promptTokens, setModelOverride, pickRoundModel, isModelId, mergeRoundUsage, emptyUsage, DEFAULT_LATE_MODEL, LATE_ROUND, type AIUsage, type RoundModelChoice } from './ai.js';
 import { reviewWithRecovery } from './recovery.js';
 import { verifyFindings, verifyModel, kept, dropped, type VerifyOutcome } from './verify.js';
-import { planSession, modelRoleOf } from './session.js';
+import { planSession, modelRoleOf, planDelta, diffSectionShas, deltaRoundsEnabled, type DeltaPlan } from './session.js';
 import { extractWriteIdentifiers, failedSearchRoots, fieldsFromHelpers, findReaders, formatReadersContext, mergeIdentifiers, readersSearchRan, searchRoots } from './readers.js';
 import { formatReviewCommentBody, isDuplicateComment } from './comments.js';
 import { savePendingReview, loadPendingReview, deletePendingReview, listPendingReviews } from './cache.js';
@@ -163,6 +163,7 @@ program
   .option('--override <reason>', `Run a round past the ${ROUND_BUDGET}-round budget; the reason is recorded with the round`)
   .option('--model <id>', 'Model to review with (default: your settings model; late chill rounds use LGTM_LATE_MODEL, claude-sonnet-5, unless set to off)')
   .option('--fresh', 'Start a new loop session instead of continuing the existing one (LGTM_SESSIONS=off disables sessions entirely)', false)
+  .option('--full-diff', 'On a continued session, send the whole diff and review every file, not only the files that moved since the last round (LGTM_DELTA_ROUNDS=off does the same)', false)
   .option('--add-dir <path>', 'Also search this directory for readers of what the diff writes (repeatable; LGTM_SIBLING_DIRS does the same)', (v: string, acc: string[]) => [...acc, v], [])
   .option('--no-readers', 'Skip the readers-of-what-this-writes search (on by default)')
   .option('--verify', 'Prove or drop each finding with a second model call before showing it (default: on in --agent mode)')
@@ -312,6 +313,7 @@ program
         explicitModel: options.model,
         harshnessExplicit,
         fresh: options.fresh,
+        fullDiff: options.fullDiff,
         addDirs: options.addDir ?? [],
         readersEnabled: options.readers !== false,
         // The verifier is on by default only where its output is read by a machine that
@@ -378,6 +380,8 @@ interface RunOptions {
   harshnessExplicit?: boolean;
   /** `--fresh`: do not continue the loop's session. */
   fresh?: boolean;
+  /** `--full-diff`: a continued session still gets the whole diff (no delta round). */
+  fullDiff?: boolean;
   /** Extra roots to search for readers of what the diff writes. */
   addDirs?: string[];
   readersEnabled?: boolean;
@@ -684,10 +688,12 @@ function recordReviewMetrics(opts: {
   verify?: { model?: string; usage: AIUsage; failed?: string };
   /** The ticket this round was judged against, when one was named. */
   ticket?: { ref: number | null; present: boolean };
-  /** Files this round did not read (diff scope); earlier findings on them stay open. */
+  /** Files this round did not read (diff scope, delta carry); earlier findings on them stay open. */
   notShown?: string[];
+  /** A delta round's reviewed files; absent for a full round. */
+  deltaFiles?: string[];
 }): { tokenEstimate: number; usage: AIUsage; loop: LoopState | null } {
-  const { repo, prNumber, diff, expanded, relatedFiles, ai, local, filesReviewed, harshness, comments, decided, recovered, branch, scope, overrideReason, diffLines, modelChoice, failed, sessionId, fileShas, modelRole, verify, ticket, notShown: unread } = opts;
+  const { repo, prNumber, diff, expanded, relatedFiles, ai, local, filesReviewed, harshness, comments, decided, recovered, branch, scope, overrideReason, diffLines, modelChoice, failed, sessionId, fileShas, modelRole, verify, ticket, notShown: unread, deltaFiles } = opts;
   let tokenEstimate = Math.ceil(diff.length / 4);
   for (const file of expanded) {
     tokenEstimate += Math.ceil(file.content.length / 4);
@@ -741,6 +747,7 @@ function recordReviewMetrics(opts: {
       },
       ticket: ticket && ticket.ref !== null ? ticket : undefined,
       notShown: unread,
+      deltaFiles,
     });
     const round = allocated ?? 1;
     if (failed) return { tokenEstimate, usage, loop: null };
@@ -769,7 +776,7 @@ function recordReviewMetrics(opts: {
 }
 
 async function runReview(options: RunOptions): Promise<void> {
-  const { prNumber, repo, local, base, dryRun, batch, auto, agent, fullContext, usageContext, relatedFiles, ai, scope, decided, overrideReason, explicitModel, harshnessExplicit, fresh, addDirs, readersEnabled, policy, charterEnabled, standardsEnabled, verifyEnabled, showDropped, ticketEnabled, ticketRef } = options;
+  const { prNumber, repo, local, base, dryRun, batch, auto, agent, fullContext, usageContext, relatedFiles, ai, scope, decided, overrideReason, explicitModel, harshnessExplicit, fresh, fullDiff, addDirs, readersEnabled, policy, charterEnabled, standardsEnabled, verifyEnabled, showDropped, ticketEnabled, ticketRef } = options;
   let harshness = options.harshness;
   // The loop chooses harshness too: a late round with no unverified BUG/SECURITY is
   // asking "is it safe now?", which is chill's question — unless -H said otherwise.
@@ -1004,6 +1011,24 @@ async function runReview(options: RunOptions): Promise<void> {
   const plan = planSession({ prior: policy?.session ?? null, contents: contentsSeen, ai, fresh, choice: initialChoice });
   const { fileShas } = plan;
   const sessionPlan = plan.session;
+  // Delta round: a CONTINUED session is sent only the diff sections that moved since its
+  // last reviewed round. Every row records every section's fingerprint; loopContext
+  // decides which rows' fingerprints count (reviewed, same round key).
+
+  const diffSections = splitDiff(diff);
+  const reviewedDiffShas = diffSectionShas(diffSections);
+  const delta: DeltaPlan | null = sessionPlan?.resume
+    ? planDelta({ sections: diffSections, priorShas: policy?.session?.fileShas, enabled: deltaRoundsEnabled(fullDiff) })
+    : null;
+  // Whether the attempt that produced the result actually ran as the delta round: a
+  // fresh-session fallback has nothing in context and is sent the whole diff.
+  const deltaUsed: { current: DeltaPlan | null } = { current: null };
+  // What the round READ, as one record: the diff scope's coverage plus, on a delta round,
+  // the files reviewed and the files carried unread (DWLF-1047).
+  const roundCoverage = (): DiffCoverage => {
+    const d = deltaUsed.current;
+    return d ? { ...coverage, filesReviewed: d.files.length, delta: { files: d.files, carried: d.carried } } : { ...coverage, delta: null };
+  };
   let choice: RoundModelChoice = plan.choice;
   if (plan.note) { if (auto) console.error(chalk.gray(plan.note)); else log(chalk.gray(plan.note)); }
   // The model is an argument of each attempt, not hidden state the ladder has to reset;
@@ -1031,10 +1056,11 @@ async function runReview(options: RunOptions): Promise<void> {
     const session = planned ? { ...planned, resume: planned.resume || started.has(planned.id) } : null;
     sessionUsed.current = session ? { id: session.id, resume: session.resume } : null;
     if (session) started.add(session.id);
-    return reviewPR(diff, pr.title, pr.body, harshness, ai, fileContents, usageContextStr, expandedContextStr, handbookContextStr, {
+    deltaUsed.current = planned === sessionPlan && session?.resume ? delta : null;
+    return reviewPR(deltaUsed.current?.diff ?? diff, pr.title, pr.body, harshness, ai, fileContents, usageContextStr, expandedContextStr, handbookContextStr, {
       scope, decided, charter: charterContextStr, standards: standardsContextStr, ticket: ticket.block, enforceSchema: attempt.enforceSchema,
       readersContext: readersContextStr,
-      session: session ? { ...session, round: policy?.loopRound ?? 1 } : undefined,
+      session: session ? { ...session, round: policy?.loopRound ?? 1, delta: deltaUsed.current ?? undefined } : undefined,
     });
   };
   if (sessionPlan) {
@@ -1043,13 +1069,17 @@ async function runReview(options: RunOptions): Promise<void> {
       : `⟳  session: new ${sessionPlan.id.slice(0, 8)} for this loop`;
     if (auto) console.error(chalk.gray(line)); else log(chalk.gray(line));
   }
+  if (delta) {
+    const line = `Δ  delta round: reviewing ${delta.files.length} of ${diffSections.length} file(s) that moved since the last round; ${delta.carried.length} carried with their findings open (--full-diff to review all)`;
+    if (auto) console.error(chalk.gray(line)); else log(chalk.gray(line));
+  }
   // The failed attempt's model choice is passed in, not closed over: the recovery ladder
   // changes the choice between attempts and the row must name the model that actually failed.
   const logFailedRound = (why: string, attempted: RoundModelChoice) => recordReviewMetrics({
     repo, prNumber, diff, expanded, relatedFiles, ai, local,
     filesReviewed: () => changedFilesOf().length, harshness, comments: [], decided,
     branch: local ? undefined : pr.headRef, scope, overrideReason, diffLines, modelChoice: attempted, failed: why,
-    sessionId: sessionUsed.current?.id, fileShas, modelRole: modelRoleOf(attempted),
+    sessionId: sessionUsed.current?.id, fileShas: { ...fileShas, ...reviewedDiffShas }, modelRole: modelRoleOf(attempted),
     notShown: [...skippedPaths],
   });
   let result: Awaited<ReturnType<typeof review>>;
@@ -1130,8 +1160,10 @@ async function runReview(options: RunOptions): Promise<void> {
     // re-raised and then refuted would read as FIXED.
     filesReviewed: () => changedFilesOf().length, harshness, comments: result.comments, decided, recovered: result.recovered,
     branch: local ? undefined : pr.headRef, scope, overrideReason, diffLines, modelChoice: choice,
-    sessionId: sessionUsed.current?.id, fileShas, modelRole: modelRoleOf(choice),
-    notShown: [...skippedPaths],
+    sessionId: sessionUsed.current?.id, fileShas: { ...fileShas, ...reviewedDiffShas }, modelRole: modelRoleOf(choice),
+    // Carried files were not read this round: their findings stay open, like skipped ones.
+    notShown: [...skippedPaths, ...(deltaUsed.current?.carried ?? [])],
+    deltaFiles: deltaUsed.current?.files,
     usage: mergeRoundUsage(reviewUsage, verifyUsage),
     verify: verifyOutcome ? { model: verifyOutcome.model, usage: verifyUsage, failed: verifyOutcome.failed } : undefined,
     ticket: { ref: ticket.ref, present: Boolean(ticket.block) },
@@ -1192,7 +1224,7 @@ async function runReview(options: RunOptions): Promise<void> {
       recovered: result.recovered,
       ticket: { ref: ticket.ref, present: Boolean(ticket.block), reason: ticket.reason },
       verify: verifySummary,
-      coverage,
+      coverage: roundCoverage(),
     }));
     return;
   }
@@ -1201,7 +1233,7 @@ async function runReview(options: RunOptions): Promise<void> {
   // a rendered list otherwise) and stop before any dedup/posting logic.
   if (local) {
     if (auto) {
-      console.log(formatAutoResult({ coverage, success: true, dryRun: true, summary: result.summary, commentsPosted: 0, duplicatesSkipped: 0, comments: shownComments, verify: verifySummary }));
+      console.log(formatAutoResult({ coverage: roundCoverage(), success: true, dryRun: true, summary: result.summary, commentsPosted: 0, duplicatesSkipped: 0, comments: shownComments, verify: verifySummary }));
       return;
     }
     if (shownComments.length === 0) {
@@ -1238,7 +1270,7 @@ async function runReview(options: RunOptions): Promise<void> {
 
   if (postableComments.length === 0) {
     if (auto) {
-      console.log(formatAutoResult({ coverage, success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: 0, comments: [], verify: verifySummary }));
+      console.log(formatAutoResult({ coverage: roundCoverage(), success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: 0, comments: [], verify: verifySummary }));
     } else {
       log(chalk.green('✓ LGTM — no issues found'));
     }
@@ -1256,7 +1288,7 @@ async function runReview(options: RunOptions): Promise<void> {
 
   if (commentsToReview.length === 0) {
     if (auto) {
-      console.log(formatAutoResult({ coverage, success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: duplicateCount, comments: [], verify: verifySummary }));
+      console.log(formatAutoResult({ coverage: roundCoverage(), success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: duplicateCount, comments: [], verify: verifySummary }));
     } else {
       log(chalk.green('✓ All detected issues were already commented on'));
     }
@@ -1340,7 +1372,7 @@ async function runReview(options: RunOptions): Promise<void> {
 
   if (selectedComments.length === 0) {
     if (auto) {
-      console.log(formatAutoResult({ coverage, success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: duplicateCount, comments: [], verify: verifySummary }));
+      console.log(formatAutoResult({ coverage: roundCoverage(), success: true, dryRun, summary: result.summary, commentsPosted: 0, duplicatesSkipped: duplicateCount, comments: [], verify: verifySummary }));
     } else {
       log(chalk.gray('\nNo comments to post.'));
     }
@@ -1349,7 +1381,7 @@ async function runReview(options: RunOptions): Promise<void> {
 
   if (dryRun) {
     if (auto) {
-      console.log(formatAutoResult({ coverage,
+      console.log(formatAutoResult({ coverage: roundCoverage(),
         success: true,
         dryRun: true,
         summary: result.summary,
@@ -1412,7 +1444,7 @@ async function runReview(options: RunOptions): Promise<void> {
     }
   } catch (uploadError: any) {
     if (auto) {
-      console.log(formatAutoResult({ coverage, success: false, error: uploadError?.message ?? String(uploadError), summary: result.summary, commentsPosted: commentsPostedCount, duplicatesSkipped: duplicateCount, comments: selectedComments.slice(0, commentsPostedCount), verify: verifySummary }));
+      console.log(formatAutoResult({ coverage: roundCoverage(), success: false, error: uploadError?.message ?? String(uploadError), summary: result.summary, commentsPosted: commentsPostedCount, duplicatesSkipped: duplicateCount, comments: selectedComments.slice(0, commentsPostedCount), verify: verifySummary }));
     } else {
       logErr(chalk.red(`\n✗ Upload failed: ${uploadError?.message ?? String(uploadError)}`));
       log(chalk.yellow(`\n💾 Comments saved locally. Retry with:`));
@@ -1425,7 +1457,7 @@ async function runReview(options: RunOptions): Promise<void> {
   try { deletePendingReview(prNumber, repoForCache); } catch { /* ignore */ }
 
   if (auto) {
-    console.log(formatAutoResult({ coverage,
+    console.log(formatAutoResult({ coverage: roundCoverage(),
       success: true,
       dryRun,
       summary: result.summary,

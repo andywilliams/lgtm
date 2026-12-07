@@ -112,3 +112,67 @@ export function planSession(input: {
   const note = prior && !fresh ? `⟳  session: not continuing ${prior.id.slice(0, 8)} (${why}) — opening a new one` : undefined;
   return { fileShas, session: { id: newId(), resume: false, changedSinceLast: {}, unchangedFiles: [] }, choice, note };
 }
+
+/**
+ * Delta re-rounds (item 4 of the big-PR work). A continued session already holds the
+ * full diff it was shown on earlier rounds, so a later round sends only the diff
+ * sections of files whose section moved since the last round that SUCCEEDED, and is
+ * told to review just those. A file left out is "carried": its open findings stay open
+ * through the same not-shown rule that keeps findings on --exclude'd files open
+ * (DisposeOptions.notShown), so absence is never read as "fixed", and the STOP rule
+ * still refuses while a BUG stands on one.
+ *
+ * Each file's section is fingerprinted under `@diff:<path>` on every row. Which rows'
+ * fingerprints COUNT is the log's call (loopContext): only rounds that reviewed, under
+ * the current round key — a failed or salvaged round's files are offered again.
+ */
+export const DIFF_KEY_PREFIX = '@diff:';
+
+export function diffSectionShas(sections: { path: string; text: string }[]): Record<string, string> {
+  const shas: Record<string, string> = {};
+  // Trailing newlines trimmed: splitDiff leaves the last section's final newline on it and
+  // the others' off, so the same section would hash differently by position alone.
+  for (const s of sections) shas[DIFF_KEY_PREFIX + s.path] = createHash('sha1').update(s.text.replace(/\n+$/, '')).digest('hex');
+  return shas;
+}
+
+export interface DeltaPlan {
+  /** The diff to send: only the sections that moved, joined exactly as splitDiff cut them. */
+  diff: string;
+  /** Files whose section moved (or is new) since the last reviewed round. */
+  files: string[];
+  /** Files still in the diff whose section did not move: their findings carry, unread. */
+  carried: string[];
+}
+
+/**
+ * The delta for a round, or null for a full round. Full when: delta rounds are off
+ * (`LGTM_DELTA_ROUNDS=off` or --full-diff), the session never recorded diff
+ * fingerprints (opened before this existed, so nothing says what it saw), nothing moved
+ * (a re-run at another harshness or scope gets the whole diff, as before), or
+ * everything moved (a delta would equal the diff).
+ */
+export function planDelta(input: {
+  sections: { path: string; text: string }[];
+  priorShas: Record<string, string> | null | undefined;
+  enabled: boolean;
+}): DeltaPlan | null {
+  const { sections, priorShas, enabled } = input;
+  if (!enabled || !priorShas || !Object.keys(priorShas).some((k) => k.startsWith(DIFF_KEY_PREFIX))) return null;
+  const now = diffSectionShas(sections);
+  const moved = sections.filter((s) => priorShas[DIFF_KEY_PREFIX + s.path] !== now[DIFF_KEY_PREFIX + s.path]);
+  if (moved.length === 0 || moved.length === sections.length) return null;
+  const movedPaths = new Set(moved.map((s) => s.path));
+  return {
+    diff: moved.map((s) => s.text).join('\n'),
+    files: moved.map((s) => s.path),
+    carried: sections.filter((s) => !movedPaths.has(s.path)).map((s) => s.path),
+  };
+}
+
+/** Delta rounds are on unless switched off; --full-diff beats the environment. */
+export function deltaRoundsEnabled(fullDiffFlag: boolean | undefined, envValue = process.env.LGTM_DELTA_ROUNDS): boolean {
+  if (fullDiffFlag) return false;
+  return (envValue ?? '').toLowerCase() !== 'off';
+}
+

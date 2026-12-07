@@ -61,6 +61,12 @@ export interface DiffCoverage {
    * "no attribute skips" means something only when `read` is true.
    */
   attributes: { read: boolean; source: string | null; notReadBecause: AttributesNotRead | null };
+  /**
+   * A delta round (DWLF-1047): the files reviewed this round and the files CARRIED, still in
+   * the diff but not re-read, their open findings left open. filesReviewed then counts only
+   * `files`, so filesInDiff = filesReviewed + skipped + carried. null/absent = a full round.
+   */
+  delta?: { files: string[]; carried: string[] } | null;
 }
 
 export interface ScopedDiff {

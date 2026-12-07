@@ -121,3 +121,51 @@ test('planSession can be told there is no configured model, by parameter (DWLF-2
   assert.equal(changed.session?.resume, false);
   assert.match(changed.note ?? '', /full:cli-default, this round needs full:claude-fable-5-1/);
 });
+
+import { planDelta, diffSectionShas, deltaRoundsEnabled, DIFF_KEY_PREFIX } from './session.js';
+import { splitDiff } from './diffScope.js';
+
+const sec = (path: string, body: string) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n${body}\n`;
+const sections = (...pairs: [string, string][]) => splitDiff(pairs.map(([p, b]) => sec(p, b)).join(''));
+
+test('planDelta sends only the sections that moved, and carries the rest', () => {
+  const before = diffSectionShas(sections(['a.ts', '+a1'], ['b.ts', '+b1'], ['c.ts', '+c1']));
+  const now = sections(['a.ts', '+a2'], ['b.ts', '+b1'], ['c.ts', '+c1'], ['d.ts', '+d1']);
+  const d = planDelta({ sections: now, priorShas: before, enabled: true });
+  assert.deepEqual(d?.files, ['a.ts', 'd.ts'], 'a moved section and a new file');
+  assert.deepEqual(d?.carried, ['b.ts', 'c.ts']);
+  assert.ok(d!.diff.includes('+a2') && d!.diff.includes('+d1'));
+  assert.ok(!d!.diff.includes('+b1') && !d!.diff.includes('+c1'));
+  assert.deepEqual(splitDiff(d!.diff).map((f) => f.path), ['a.ts', 'd.ts'], 'the delta is itself a well-formed diff');
+});
+
+test('planDelta falls back to a full round whenever a delta would mislead or save nothing', () => {
+  const s = sections(['a.ts', '+a1'], ['b.ts', '+b1']);
+  const shas = diffSectionShas(s);
+  assert.equal(planDelta({ sections: s, priorShas: shas, enabled: false }), null, 'switched off');
+  assert.equal(planDelta({ sections: s, priorShas: { 'a.ts': 'x' }, enabled: true }), null, 'session never recorded diff fingerprints');
+  assert.equal(planDelta({ sections: s, priorShas: null, enabled: true }), null, 'no session');
+  assert.equal(planDelta({ sections: s, priorShas: shas, enabled: true }), null, 'nothing moved: a re-run reviews everything');
+  const allMoved = sections(['a.ts', '+a2'], ['b.ts', '+b2']);
+  assert.equal(planDelta({ sections: allMoved, priorShas: shas, enabled: true }), null, 'everything moved');
+});
+
+test('diff fingerprints in a session do not count as files changed since last round', () => {
+  const p = plan({ prior: prior({ fileShas: { [DIFF_KEY_PREFIX + 'a.ts']: 'x' } }), contents, ai: 'claude', choice: full });
+  assert.equal(p.session?.resume, true);
+  assert.ok(!Object.keys(p.session!.changedSinceLast).some((k) => k.startsWith(DIFF_KEY_PREFIX)));
+  assert.ok(!p.session!.unchangedFiles.some((k) => k.startsWith(DIFF_KEY_PREFIX)));
+});
+
+test('--full-diff beats the environment; LGTM_DELTA_ROUNDS=off switches delta rounds off', () => {
+  assert.equal(deltaRoundsEnabled(undefined, ''), true);
+  assert.equal(deltaRoundsEnabled(undefined, 'OFF'), false);
+  assert.equal(deltaRoundsEnabled(true, ''), false);
+});
+
+test('a section that only changed position in the diff has not moved', () => {
+  const before = diffSectionShas(sections(['a.ts', '+a'], ['z.ts', '+z']));
+  const now = diffSectionShas(sections(['z.ts', '+z'], ['m.ts', '+m'], ['a.ts', '+a']));
+  assert.equal(now[DIFF_KEY_PREFIX + 'a.ts'], before[DIFF_KEY_PREFIX + 'a.ts']);
+  assert.equal(now[DIFF_KEY_PREFIX + 'z.ts'], before[DIFF_KEY_PREFIX + 'z.ts']);
+});

@@ -209,6 +209,7 @@ Because settings are not loaded, lgtm pins the model and effort itself:
 | `LGTM_MAX_DIFF_CHARS` | `150000` | refuse (never cut) a diff larger than this after exclusions; `--max-diff-chars` wins |
 | `LGTM_TIMEOUT_MS` | 15 minutes | how long one model call may take before lgtm gives up and says why |
 | `LGTM_SESSIONS` | *(on)* | `off` = every round is a one-off call instead of resuming the loop's session |
+| `LGTM_DELTA_ROUNDS` | *(on)* | `off` = a continued session still reviews the whole diff each round; `--full-diff` does the same for one run |
 | `LGTM_SYSTEM_DIR` | — | where to look for `SYSTEM.md` when no charter points at one |
 | `LGTM_LINT_PROBE_TIMEOUT_MS` | 60s | how long `standards init` waits for the target repo's ESLint over the fragment it wrote |
 
@@ -317,6 +318,10 @@ Applies to `review`, `recheck`, `quiz` and `arch review`. `gh` output is read wi
 ### One session per loop — the prompt cache does the rest
 
 The first round of a loop opens a Claude session and sends the full, stable-first prompt. Every later round **resumes** that session and sends only what moved: the current contents of files changed since the session last saw them, the current diff, and the per-round instructions. Everything the session already holds is a prompt-cache read. Measured: a resumed turn read 86k of 86k tokens from cache and cost $0.018 against $0.32 for the first. A session is continued when its model role fits the round: the same role, or a full-model session carrying a round that would merely have gone cheaper (a cached full-model turn beats an uncached cheaper one); a cheaper-model session is not continued into a round that needs the full model, and `--model` is matched exactly. A charter, standards or handbook edited mid-loop reaches the session as updated context; an lgtm upgrade that changes the reviewer's own rules restarts it. `--fresh` starts a new session; `LGTM_SESSIONS=off` makes every round a one-off call. One transcript per loop is written under the CLI's project dir for the repo and is subject to the CLI's own retention (`cleanupPeriodDays`, 30 by default).
+
+### Later rounds review what moved
+
+On a round that continues the loop's session, lgtm sends only the diff of the files whose part of the change moved since the last round that produced a review, and tells the reviewer to review just those (plus how they now interact with the rest, which the session already holds). The other files are **carried**: not re-read, their open findings stay open (the same rule as `--exclude`d files), and the stopping rule will not say STOP while a BUG/SECURITY is open on one. Fix it (the file then moves and is re-reviewed) or dismiss it. Every JSON output says which in `coverage.delta: { files, carried }` (`null` on a round that reviewed every file; `filesReviewed` then counts only the delta). A round is full when the session is new or restarted, on the first round under a key (a PR's first round after `--local` rounds reviews everything), when nothing moved (a re-run at another harshness or scope), when everything moved, or with `--full-diff` / `LGTM_DELTA_ROUNDS=off`. A failed or salvaged round's files are offered again on the next one. A delta round that raises nothing counts as clean, but not as the "found nothing, stop" round.
 
 ### The loop remembers, so you don't
 
