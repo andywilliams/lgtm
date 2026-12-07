@@ -641,6 +641,12 @@ test('delta rounds (DWLF-1047): only reviewed rounds under this key say which fi
   logReview({ ...row, reviewedAt: '2026-12-07T10:12:00.000Z', diffSha: 'P2b', fileShas: { [D('a.ts')]: 'a2' } });
   assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [D('a.ts')], 'no stale b.ts fingerprint');
 
+  // A --local turn of the same session after the PR rounds: the next PR round has no baseline (full round).
+  logReview({ ...row, prNumber: 0, mode: 'local', roundKey: 'local:feat/d', reviewedAt: '2026-12-07T10:13:00.000Z', diffSha: 'L2', fileShas: { [D('a.ts')]: 'L-a2' } });
+  assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [], 'the session last looked under the other key');
+  logReview({ ...row, reviewedAt: '2026-12-07T10:14:00.000Z', diffSha: 'P2c', fileShas: { [D('a.ts')]: 'a3' } });
+  assert.equal(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas[D('a.ts')], 'a3', 'a PR round restores the baseline');
+
   // A delta round that raised nothing is clean but not "empty": it was told not to repeat itself on what it carried.
   const delta = logReview({ ...row, reviewedAt: '2026-12-07T10:15:00.000Z', diffSha: 'P3', deltaFiles: ['a.ts'], notShown: ['b.ts'] });
   logFindings(delta.id, repo, 'pr:9', delta.round!, []);

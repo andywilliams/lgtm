@@ -294,11 +294,13 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
   if (sessionRow?.session_id) {
     // Content shas accumulate across the session's rounds. Round fingerprints (`@diff:<path>`,
     // `@brief:*`, DWLF-1047) say which files a delta round may CARRY, so they come from ONE
-    // row — the latest that actually reviewed: not failed, not salvaged (its findings may be
-    // missing their tail), under THIS round key (the PR's first round is the first that can
-    // post, so it never carries files only a --local round read). Never merged across rows:
-    // a file that left the change and came back would otherwise match a stale fingerprint
-    // and be carried although its findings were disposed while it was out.
+    // row — the session's latest that actually reviewed (not failed, not salvaged: its
+    // findings may be missing their tail) — and only when that row is under THIS round key.
+    // A session's last look under the other key (the PR's first round after --local rounds,
+    // or a --local turn between PR rounds) means a full round: the PR round is the one that
+    // can post, and the session's last view may be a working tree the PR never had. Never
+    // merged across rows: a file that left the change and came back would otherwise match a
+    // stale fingerprint and be carried although its findings were disposed while it was out.
     const fileShas: Record<string, string> = {};
     let fingerprints: Record<string, string> = {};
     for (const r of run) {
@@ -306,8 +308,8 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
       let shas: Record<string, string>;
       try { shas = JSON.parse(r.file_shas); } catch { continue; /* ignore a bad row */ }
       for (const [k, v] of Object.entries(shas)) if (!isRoundFingerprint(k)) fileShas[k] = v;
-      if (!r.failed && !r.recovered && r.round_key === roundKey) {
-        fingerprints = Object.fromEntries(Object.entries(shas).filter(([k]) => isRoundFingerprint(k)));
+      if (!r.failed && !r.recovered) {
+        fingerprints = r.round_key === roundKey ? Object.fromEntries(Object.entries(shas).filter(([k]) => isRoundFingerprint(k))) : {};
       }
     }
     Object.assign(fileShas, fingerprints);

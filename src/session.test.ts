@@ -137,6 +137,8 @@ test('planDelta sends only the sections that moved, carries the rest, and names 
   assert.deepEqual(d?.files, ['a.ts', 'd.ts'], 'a moved section and a new file');
   assert.deepEqual(d?.carried, ['b.ts', 'c.ts']);
   assert.deepEqual(d?.left, ['gone.ts']);
+  const excluded = planDelta({ sections: now, priorShas: before, brief, enabled: true, skipped: ['gone.ts'] });
+  assert.deepEqual(excluded?.left, [], 'a file only --exclude\'d this round is still in the change');
   assert.ok(d!.diff.includes('+a2') && d!.diff.includes('+d1'));
   assert.ok(!d!.diff.includes('+b1') && !d!.diff.includes('+c1'));
   assert.deepEqual(splitDiff(d!.diff).map((f) => f.path), ['a.ts', 'd.ts'], 'the delta is itself a well-formed diff');

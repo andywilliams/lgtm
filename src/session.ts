@@ -180,6 +180,8 @@ export function planDelta(input: {
   priorShas: Record<string, string> | null | undefined;
   brief: ReviewBrief;
   enabled: boolean;
+  /** Files still in the change but skipped this round (--exclude, .gitattributes): not "left". */
+  skipped?: Iterable<string>;
 }): DeltaPlan | null {
   const { sections, priorShas, brief, enabled } = input;
   if (!enabled || !priorShas) return null;
@@ -193,7 +195,7 @@ export function planDelta(input: {
   const moved = sections.filter((s) => priorShas[DIFF_KEY_PREFIX + s.path] !== shas[DIFF_KEY_PREFIX + s.path]);
   if (moved.length === 0 || moved.length === sections.length) return null;
   const movedPaths = new Set(moved.map((s) => s.path));
-  const present = new Set(sections.map((s) => s.path));
+  const present = new Set([...sections.map((s) => s.path), ...(input.skipped ?? [])]);
   return {
     diff: moved.map((s) => s.text).join('\n'),
     files: moved.map((s) => s.path),

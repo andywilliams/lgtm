@@ -650,15 +650,15 @@ interface LoopState {
   model: { id: string | null; reason: string } | null;
 }
 
+/** The row-facing half of a round record. */
+const pickRecord = (r: ReturnType<typeof roundRecord>) => ({ fileShas: r.fileShas, notShown: r.notShown, deltaFiles: r.deltaFiles });
+
 /**
  * Best-effort metrics logging for a completed review: the review row (with measured
  * usage drained from the AI ledger), one row per finding, and the disposition of the
  * previous round's findings now that this round has run. Local rounds are logged too,
  * keyed on the branch, so a pre-PR loop is as visible as a PR one. Never throws.
  */
-/** The row-facing half of a round record. */
-const pickRecord = (r: ReturnType<typeof roundRecord>) => ({ fileShas: r.fileShas, notShown: r.notShown, deltaFiles: r.deltaFiles });
-
 function recordReviewMetrics(opts: {
   repo?: string;
   prNumber: number;
@@ -1022,7 +1022,7 @@ async function runReview(options: RunOptions): Promise<void> {
   const brief = { harshness, scope };
   const fingerprints = roundFingerprints(diffSections, brief);
   const delta: DeltaPlan | null = sessionPlan?.resume
-    ? planDelta({ sections: diffSections, priorShas: policy?.session?.fileShas, brief, enabled: deltaRoundsEnabled(fullDiff) })
+    ? planDelta({ sections: diffSections, priorShas: policy?.session?.fileShas, brief, enabled: deltaRoundsEnabled(fullDiff), skipped: skippedPaths })
     : null;
   // Whether the attempt that produced the result actually ran as the delta round: a
   // fresh-session fallback has nothing in context and is sent the whole diff.
