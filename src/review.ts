@@ -151,7 +151,7 @@ export interface ReviewPromptInput {
     /** The ticket this change is meant to deliver, as a prompt block (see ticket.ts). */
     ticket?: string;
     /** Continue the loop's session instead of starting fresh; only what moved is sent. */
-    session?: { id: string; resume: boolean; round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[] };
+    session?: { id: string; resume: boolean; round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[]; left?: string[] } };
   };
 }
 
@@ -312,8 +312,8 @@ If no issues found, respond with:
  * versions in context), the current diff, and the per-round instructions. The reviewer
  * is told this is a later round of the same change, so it judges the code as it is now.
  */
-export function buildResumePrompt(input: ReviewPromptInput & { round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[] }): string {
-  const { prTitle, harshness, round, changedSinceLast, unchangedFiles, usageContext } = input;
+export function buildResumePrompt(input: ReviewPromptInput & { round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[]; left?: string[] } }): string {
+  const { prTitle, harshness, round, changedSinceLast, unchangedFiles, usageContext, delta } = input;
   const volatile = buildVolatileTail(input); // title, diff, harshness, scope, decided, output format
   const entries = Object.entries(changedSinceLast).sort(([a], [b]) => a.localeCompare(b));
   const context = entries.filter(([p]) => p.startsWith('@'));
@@ -330,11 +330,22 @@ export function buildResumePrompt(input: ReviewPromptInput & { round: number; ch
   // Symbol usages and readers are recomputed from the current diff and are small: always current.
   const usage = usageContext ? `\n${usageContext}\n` : '';
   const readers = input.readersContext ? `\n${input.readersContext}\n` : '';
+  // A delta round: the Diff below holds only the files that moved. The rest of the change
+  // is in this conversation from earlier rounds, and findings on it carry without a re-read.
+  const deltaSection = delta
+    ? `## This round reviews only what moved
+The Diff below holds ONLY the ${delta.files.length} file(s) whose part of the change moved since your last review: ${delta.files.join(', ')}.
+Review those files as they are now, including how they now interact with the rest of the change, which you have already seen in this conversation. Re-raise any earlier finding on them that still applies; do not repeat one the current code no longer exhibits.
+Not moved since your last review, and not re-reviewed this round: ${delta.carried.join(', ')}. Your findings on them stand as raised; do not repeat them. Raise a NEW finding on one of them only when a moved file breaks it.
+${delta.left?.length ? `No longer part of the change at all: ${delta.left.join(', ')}. Disregard their earlier hunks in this conversation; nothing in the change still adds what they added.
+` : ''}
+`
+    : '';
   return `# Review round ${round} of "${prTitle}" — the code has moved on since your last review
 
 This is a later round of the SAME change. Everything you were given before (repo charter, standards, related files, file contents) still applies unless replaced below. Judge the code AS IT IS NOW: a finding from an earlier round that the current code no longer exhibits must not be repeated; a finding that still applies should be raised again. Harshness for this round: ${harshness}.
 
-${contextSection}${changedSection}${unchanged}${usage}${readers}${volatile}`;
+${deltaSection}${contextSection}${changedSection}${unchanged}${usage}${readers}${volatile}`;
 }
 
 /**
@@ -355,7 +366,7 @@ export async function reviewPR(
   const input = { diff, prTitle, prBody, harshness, fileContents, usageContext, expandedContext, handbookContext, readersContext: extra?.readersContext, extra };
   const s = extra?.session;
   const fullPrompt = s?.resume
-    ? buildResumePrompt({ ...input, round: s.round, changedSinceLast: s.changedSinceLast, unchangedFiles: s.unchangedFiles })
+    ? buildResumePrompt({ ...input, round: s.round, changedSinceLast: s.changedSinceLast, unchangedFiles: s.unchangedFiles, delta: s.delta })
     : buildReviewPrompt(input);
   // The schema is a retry tool, not a default: measured, it adds a second CLI turn that
   // misses the prompt cache (2.3× the cost of a small call), so it is used only when a

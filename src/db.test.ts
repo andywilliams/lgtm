@@ -619,3 +619,46 @@ test('the skip list is stored, so every reader of the stopping rule sees an unre
   logReview({ ...base, reviewedAt: '2026-12-06T13:00:00.000Z', diffSha: 'c', failed: true });
   assert.deepEqual(getLoopSummary(repo, key).openUnreadFiles, ['gen/client.ts']);
 });
+
+test('delta rounds (DWLF-1047): only reviewed rounds under this key say which files may be carried; a delta round is never "empty"', async () => {
+  const { logReview, logFindings, loopContext, getLoopSummary } = await import('./db.js');
+  const repo = 'delta/repo';
+  const row = { repo, prNumber: 9, filesReviewed: 2, contextFilesAdded: 0, contextReasons: '[]', tokenCount: 1, model: 'claude', usedContextExpansion: false, falseNegative: false, mode: 'pr' as const, roundKey: 'pr:9', branch: 'feat/d', sessionId: 'sess-d' };
+  const D = (p: string) => `@diff:${p}`;
+  // A --local round on the branch, same session: its fingerprints must not let PR round 1 carry anything.
+  logReview({ ...row, prNumber: 0, mode: 'local', roundKey: 'local:feat/d', reviewedAt: '2026-12-07T10:00:00.000Z', diffSha: 'L', fileShas: { 'a.ts': 'c1', [D('a.ts')]: 'L-a' } });
+  assert.deepEqual(loopContext(repo, 'pr:9', 'feat/d').session?.fileShas, { 'a.ts': 'c1' }, 'local fingerprints do not cross into the PR key; content shas still do');
+  logReview({ ...row, reviewedAt: '2026-12-07T10:05:00.000Z', diffSha: 'P1', fileShas: { [D('a.ts')]: 'a1', [D('b.ts')]: 'b1' } });
+  // A failed round and a salvaged round record fingerprints that must not count.
+  logReview({ ...row, reviewedAt: '2026-12-07T10:10:00.000Z', diffSha: 'P2', failed: true, fileShas: { [D('a.ts')]: 'a2-failed' } });
+  logReview({ ...row, reviewedAt: '2026-12-07T10:11:00.000Z', diffSha: 'P2', recovered: true, fileShas: { [D('b.ts')]: 'b2-salvaged' } });
+  const shas = loopContext(repo, 'pr:9', 'feat/d').session!.fileShas;
+  assert.equal(shas[D('a.ts')], 'a1', 'a failed round\'s files are offered again');
+  assert.equal(shas[D('b.ts')], 'b1', 'a salvaged round\'s files are offered again');
+
+  // Fingerprints come from the latest reviewed row ONLY: b.ts left the change in this round,
+  // so if it comes back identical it must not match round 1's fingerprint and be carried.
+  logReview({ ...row, reviewedAt: '2026-12-07T10:12:00.000Z', diffSha: 'P2b', fileShas: { [D('a.ts')]: 'a2' } });
+  assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [D('a.ts')], 'no stale b.ts fingerprint');
+
+  // A --local turn of the same session after the PR rounds: the next PR round has no baseline (full round).
+  logReview({ ...row, prNumber: 0, mode: 'local', roundKey: 'local:feat/d', reviewedAt: '2026-12-07T10:13:00.000Z', diffSha: 'L2', fileShas: { [D('a.ts')]: 'L-a2' } });
+  assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [], 'the session last looked under the other key');
+  logReview({ ...row, reviewedAt: '2026-12-07T10:14:00.000Z', diffSha: 'P2c', fileShas: { [D('a.ts')]: 'a3' } });
+  assert.equal(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas[D('a.ts')], 'a3', 'a PR round restores the baseline');
+  // ...and the other direction: a --local round whose session last reviewed under the PR key has no baseline either,
+  // and sees what the PR rounds sent (content shas, held tokens) although its own run holds only local rows.
+  logReview({ ...row, reviewedAt: '2026-12-07T10:14:30.000Z', diffSha: 'P2d', fileShas: { 'f.ts': 'from-pr', [D('a.ts')]: 'a4' } });
+  const local = loopContext(repo, 'local:feat/d').session!;
+  assert.equal(local.id, 'sess-d');
+  assert.deepEqual(Object.keys(local.fileShas).filter((k) => k.startsWith('@diff:')), [], 'last look was under pr:9');
+  assert.equal(local.fileShas['f.ts'], 'from-pr', 'the session saw the PR round\'s contents');
+
+  // A delta round that raised nothing is clean but not "empty": it was told not to repeat itself on what it carried.
+  const delta = logReview({ ...row, reviewedAt: '2026-12-07T10:15:00.000Z', diffSha: 'P3', deltaFiles: ['a.ts'], notShown: ['b.ts'] });
+  logFindings(delta.id, repo, 'pr:9', delta.round!, []);
+  const s = getLoopSummary(repo, 'pr:9', 'feat/d');
+  assert.equal(s.lastRoundEmpty, false);
+  logReview({ ...row, reviewedAt: '2026-12-07T10:20:00.000Z', diffSha: 'P4' });
+  assert.equal(getLoopSummary(repo, 'pr:9', 'feat/d').lastRoundEmpty, true, 'a full round that raised nothing still is');
+});

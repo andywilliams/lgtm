@@ -46,6 +46,7 @@ export const ENV_SURFACE: readonly EnvControl[] = [
   { name: 'LGTM_EFFORT', group: 'call', help: 'low|medium|high|xhigh|max (default: your settings effort for that model)' },
   { name: 'LGTM_LATE_MODEL', group: 'call', help: 'model for late (round 4+) chill review rounds (default claude-sonnet-5; "off" = always the full model)' },
   { name: 'LGTM_SESSIONS', group: 'call', help: '"off" = every round is a one-off call (default: one Claude session per loop, resumed each round for the prompt cache)' },
+  { name: 'LGTM_DELTA_ROUNDS', group: 'call', help: '"off" = a continued session still reviews the whole diff each round (default: only the files that moved since the last round; --full-diff does the same per run)' },
   { name: 'LGTM_SIBLING_DIRS', group: 'other', help: 'colon-separated repos to also search for readers of what a diff writes (same as repeating --add-dir)' },
   { name: 'LGTM_MAX_DIFF_CHARS', group: 'call', help: 'refuse (never cut) a diff larger than this after --exclude/.gitattributes skips (default 150000; --max-diff-chars wins)' },
   { name: 'LGTM_TIMEOUT_MS', group: 'call', help: 'how long one model call may take before lgtm gives up and says so (default 15 minutes)' },

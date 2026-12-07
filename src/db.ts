@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import fs from 'fs';
 import { promptTokens, type AIUsage } from './ai.js';
+import { isRoundFingerprint } from './session.js';
 import type { ReviewComment, DecidedFinding, Severity } from './types.js';
 
 // Store in ~/.lgtm/reviews.db (LGTM_DB_PATH overrides — used by tests, and by anyone
@@ -52,8 +53,10 @@ export interface ReviewLog {
   verify?: { model?: string; measured: boolean; costUsd: number | null; tokens: number | null; failed?: string };
   /** The ticket the round was judged against, and whether its text reached the reviewer. */
   ticket?: { ref: number | null; present: boolean };
-  /** Files the round did not read (skipped whole by the diff scope, DWLF-1046). */
+  /** Files the round did not read (skipped whole by the diff scope, DWLF-1046; carried by a delta round, DWLF-1047). */
   notShown?: string[];
+  /** A delta round's reviewed files (DWLF-1047); absent for a round that reviewed every file. */
+  deltaFiles?: string[];
 }
 
 // Columns added after the table was first created. Each is applied once, by name,
@@ -135,6 +138,10 @@ const REVIEW_COLUMNS: [string, string][] = [
   // Stored, not just used in-process: every reader of the stopping rule (`lgtm rounds`, the
   // budget refusal) must know the latest round never read the file an open BUG is on.
   ['not_shown', 'TEXT'],
+  // A delta round (DWLF-1047): the files it reviewed, as a JSON array; NULL = a full round.
+  // Its own column, not inferred from not_shown, so delta-vs-full cost is one WHERE clause
+  // and the stopping rule can tell a round told not to repeat itself from one that read all.
+  ['delta_files', 'TEXT'],
 ];
 
 /**
@@ -285,13 +292,32 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
   const sessionRow = [...run].reverse().find((r) => r.session_id);
   let session: LoopSession | null = null;
   if (sessionRow?.session_id) {
+    // Content shas accumulate across the session's rounds. Round fingerprints (`@diff:<path>`,
+    // `@brief:*`, DWLF-1047) say which files a delta round may CARRY, so they come from ONE
+    // row — the session's latest that actually reviewed (not failed, not salvaged: its
+    // findings may be missing their tail) — and only when that row is under THIS round key.
+    // A session's last look under the other key (the PR's first round after --local rounds,
+    // a --local turn between PR rounds, or PR rounds before a --local one) means a full round:
+    // the PR round is the one that can post, and the session's last view may be a tree the
+    // other key never had. The session's rows are read by id across BOTH keys — a --local
+    // loop's own run cannot see the PR rounds that continued its session. Never
+    // merged across rows: a file that left the change and came back would otherwise match a
+    // stale fingerprint and be carried although its findings were disposed while it was out.
+    const ofSession = sessionRows(db, repo, sessionRow.session_id);
     const fileShas: Record<string, string> = {};
-    for (const r of run) {
-      if (r.session_id !== sessionRow.session_id || !r.file_shas) continue;
-      try { Object.assign(fileShas, JSON.parse(r.file_shas)); } catch { /* ignore a bad row */ }
+    let fingerprints: Record<string, string> = {};
+    for (const r of ofSession) {
+      if (!r.file_shas) continue;
+      let shas: Record<string, string>;
+      try { shas = JSON.parse(r.file_shas); } catch { continue; /* ignore a bad row */ }
+      for (const [k, v] of Object.entries(shas)) if (!isRoundFingerprint(k)) fileShas[k] = v;
+      if (!r.failed && !r.recovered) {
+        fingerprints = r.round_key === roundKey ? Object.fromEntries(Object.entries(shas).filter(([k]) => isRoundFingerprint(k))) : {};
+      }
     }
-    const modelRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_id);
-    const roleRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_role);
+    Object.assign(fileShas, fingerprints);
+    const modelRow = [...ofSession].reverse().find((r) => r.model_id);
+    const roleRow = [...ofSession].reverse().find((r) => r.model_role);
     // No role recorded (a row from before the column existed) ⇒ null; planSession then
     // opens a new session rather than guess from the reported id's family name.
     // The session's held context is what we SENT across its rounds plus the replies.
@@ -299,8 +325,7 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
     // it is only the fallback for rows written before sent_tokens existed — over-stating
     // is the safe direction here: the session restarts earlier than it strictly must.
     let held: number | null = null;
-    for (const r of run) {
-      if (r.session_id !== sessionRow.session_id) continue;
+    for (const r of ofSession) {
       const sent = r.sent_tokens ?? r.context_tokens ?? r.prompt_tokens;
       if (sent === null && r.output_tokens === null) continue;
       held = (held ?? 0) + (sent ?? 0) + (r.sent_tokens === null ? 0 : r.output_tokens ?? 0);
@@ -387,13 +412,25 @@ interface RunRow {
   verify_cost_usd: number | null;
   verify_failed: string | null;
   not_shown: string | null;
+  delta_files: string | null;
+}
+
+const RUN_COLUMNS = 'id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed, not_shown, delta_files';
+
+/**
+ * Every round that ran in one Claude session, oldest first, WHATEVER its round key: a
+ * session crosses the --local/PR boundary in both directions, and a --local loop's own
+ * run cannot see the PR rounds that continued it — yet the session saw them.
+ */
+function sessionRows(db: Database.Database, repo: string, sessionId: string): RunRow[] {
+  return db.prepare(`SELECT ${RUN_COLUMNS} FROM reviews WHERE repo = ? AND session_id = ? AND round IS NOT NULL ORDER BY reviewed_at, id`).all(repo, sessionId) as RunRow[];
 }
 
 /** Every round under the keys, oldest first. */
 function roundsFor(db: Database.Database, repo: string, keys: string[]): RunRow[] {
   const marks = keys.map(() => '?').join(', ');
   return db.prepare(
-    `SELECT id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed, not_shown FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
+    `SELECT ${RUN_COLUMNS} FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
   ).all(repo, ...keys) as RunRow[];
 }
 
@@ -435,9 +472,9 @@ export function logReview(data: ReviewLog): { id: number; round: number | null }
       prompt_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, cost_usd, duration_ms, model_id, usage_source,
       mode, round_key, round, harshness, diff_sha, branch, scope, override_reason, recovered, diff_lines, model_reason, failed, session_id, file_shas, model_role, context_tokens, sent_tokens,
       verify_ran, verify_rules, verify_model, verify_cost_usd, verify_tokens, verify_failed,
-      ticket_ref, ticket_present, not_shown
+      ticket_ref, ticket_present, not_shown, delta_files
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const write = db.transaction((): { id: number; round: number | null } => {
     const round = data.round ?? (data.roundKey ? nextRoundIn(db, data.repo, data.roundKey) : null);
@@ -486,7 +523,8 @@ export function logReview(data: ReviewLog): { id: number; round: number | null }
     data.verify?.failed ?? null,
     data.ticket?.ref ?? null,
     data.ticket ? (data.ticket.present ? 1 : 0) : null,
-    data.notShown && data.notShown.length > 0 ? JSON.stringify(data.notShown) : null
+    data.notShown && data.notShown.length > 0 ? JSON.stringify(data.notShown) : null,
+    data.deltaFiles ? JSON.stringify(data.deltaFiles) : null
     );
     return { id: Number(result.lastInsertRowid), round };
   });
@@ -889,7 +927,9 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
     if (judging(i)) cleanRounds += 1;
   }
   const lastIdx = run.length - 1;
-  const lastRoundEmpty = lastIdx >= 0 && judging(lastIdx) && byRound.get(`${run[lastIdx].round_key}#${run[lastIdx].round}`)!.findings === 0;
+  // A delta round was told not to repeat findings on the files it carried, so "raised nothing"
+  // from one says nothing about them: it still counts as a clean round, never as an empty one.
+  const lastRoundEmpty = lastIdx >= 0 && judging(lastIdx) && !run[lastIdx].delta_files && byRound.get(`${run[lastIdx].round_key}#${run[lastIdx].round}`)!.findings === 0;
   return {
     roundKey,
     rounds,

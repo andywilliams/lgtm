@@ -112,3 +112,18 @@ test('the PR description is fenced as untrusted data, like the ticket', () => {
   // An empty description stays the plain marker it was — nothing to fence.
   assert.match(buildVolatileTail({ ...base, prBody: '' } as any), /\(no description\)/);
 });
+
+test('a delta round names what moved and what carries, before the diff; no delta, no section', async () => {
+  const { buildResumePrompt } = await import('./review.js');
+  const p = buildResumePrompt({ ...base, diff: '+moved only', round: 3, changedSinceLast: {}, unchangedFiles: [], delta: { files: ['src/z.ts'], carried: ['src/a.ts', 'src/b.ts'] } });
+  assert.ok(p.includes('## This round reviews only what moved'));
+  assert.ok(p.includes('ONLY the 1 file(s) whose part of the change moved since your last review: src/z.ts'));
+  assert.ok(p.includes('not re-reviewed this round: src/a.ts, src/b.ts'));
+  assert.ok(p.includes('+moved only'));
+  assert.ok(p.indexOf('## This round reviews only what moved') < p.indexOf('## Diff'));
+  assert.ok(!p.includes('No longer part of the change'), 'nothing left, nothing said');
+  const left = buildResumePrompt({ ...base, round: 3, changedSinceLast: {}, unchangedFiles: [], delta: { files: ['src/z.ts'], carried: ['src/a.ts'], left: ['src/old.ts'] } });
+  assert.ok(left.includes('No longer part of the change at all: src/old.ts'));
+  const plain = buildResumePrompt({ ...base, round: 3, changedSinceLast: {}, unchangedFiles: [] });
+  assert.ok(!plain.includes('reviews only what moved'));
+});
