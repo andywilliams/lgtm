@@ -297,14 +297,17 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
     // row — the session's latest that actually reviewed (not failed, not salvaged: its
     // findings may be missing their tail) — and only when that row is under THIS round key.
     // A session's last look under the other key (the PR's first round after --local rounds,
-    // or a --local turn between PR rounds) means a full round: the PR round is the one that
-    // can post, and the session's last view may be a working tree the PR never had. Never
+    // a --local turn between PR rounds, or PR rounds before a --local one) means a full round:
+    // the PR round is the one that can post, and the session's last view may be a tree the
+    // other key never had. The session's rows are read by id across BOTH keys — a --local
+    // loop's own run cannot see the PR rounds that continued its session. Never
     // merged across rows: a file that left the change and came back would otherwise match a
     // stale fingerprint and be carried although its findings were disposed while it was out.
+    const ofSession = sessionRows(db, repo, sessionRow.session_id);
     const fileShas: Record<string, string> = {};
     let fingerprints: Record<string, string> = {};
-    for (const r of run) {
-      if (r.session_id !== sessionRow.session_id || !r.file_shas) continue;
+    for (const r of ofSession) {
+      if (!r.file_shas) continue;
       let shas: Record<string, string>;
       try { shas = JSON.parse(r.file_shas); } catch { continue; /* ignore a bad row */ }
       for (const [k, v] of Object.entries(shas)) if (!isRoundFingerprint(k)) fileShas[k] = v;
@@ -313,8 +316,8 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
       }
     }
     Object.assign(fileShas, fingerprints);
-    const modelRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_id);
-    const roleRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_role);
+    const modelRow = [...ofSession].reverse().find((r) => r.model_id);
+    const roleRow = [...ofSession].reverse().find((r) => r.model_role);
     // No role recorded (a row from before the column existed) ⇒ null; planSession then
     // opens a new session rather than guess from the reported id's family name.
     // The session's held context is what we SENT across its rounds plus the replies.
@@ -322,8 +325,7 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
     // it is only the fallback for rows written before sent_tokens existed — over-stating
     // is the safe direction here: the session restarts earlier than it strictly must.
     let held: number | null = null;
-    for (const r of run) {
-      if (r.session_id !== sessionRow.session_id) continue;
+    for (const r of ofSession) {
       const sent = r.sent_tokens ?? r.context_tokens ?? r.prompt_tokens;
       if (sent === null && r.output_tokens === null) continue;
       held = (held ?? 0) + (sent ?? 0) + (r.sent_tokens === null ? 0 : r.output_tokens ?? 0);
@@ -413,11 +415,22 @@ interface RunRow {
   delta_files: string | null;
 }
 
+const RUN_COLUMNS = 'id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed, not_shown, delta_files';
+
+/**
+ * Every round that ran in one Claude session, oldest first, WHATEVER its round key: a
+ * session crosses the --local/PR boundary in both directions, and a --local loop's own
+ * run cannot see the PR rounds that continued it — yet the session saw them.
+ */
+function sessionRows(db: Database.Database, repo: string, sessionId: string): RunRow[] {
+  return db.prepare(`SELECT ${RUN_COLUMNS} FROM reviews WHERE repo = ? AND session_id = ? AND round IS NOT NULL ORDER BY reviewed_at, id`).all(repo, sessionId) as RunRow[];
+}
+
 /** Every round under the keys, oldest first. */
 function roundsFor(db: Database.Database, repo: string, keys: string[]): RunRow[] {
   const marks = keys.map(() => '?').join(', ');
   return db.prepare(
-    `SELECT id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed, not_shown, delta_files FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
+    `SELECT ${RUN_COLUMNS} FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
   ).all(repo, ...keys) as RunRow[];
 }
 

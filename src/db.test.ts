@@ -646,6 +646,13 @@ test('delta rounds (DWLF-1047): only reviewed rounds under this key say which fi
   assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [], 'the session last looked under the other key');
   logReview({ ...row, reviewedAt: '2026-12-07T10:14:00.000Z', diffSha: 'P2c', fileShas: { [D('a.ts')]: 'a3' } });
   assert.equal(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas[D('a.ts')], 'a3', 'a PR round restores the baseline');
+  // ...and the other direction: a --local round whose session last reviewed under the PR key has no baseline either,
+  // and sees what the PR rounds sent (content shas, held tokens) although its own run holds only local rows.
+  logReview({ ...row, reviewedAt: '2026-12-07T10:14:30.000Z', diffSha: 'P2d', fileShas: { 'f.ts': 'from-pr', [D('a.ts')]: 'a4' } });
+  const local = loopContext(repo, 'local:feat/d').session!;
+  assert.equal(local.id, 'sess-d');
+  assert.deepEqual(Object.keys(local.fileShas).filter((k) => k.startsWith('@diff:')), [], 'last look was under pr:9');
+  assert.equal(local.fileShas['f.ts'], 'from-pr', 'the session saw the PR round\'s contents');
 
   // A delta round that raised nothing is clean but not "empty": it was told not to repeat itself on what it carried.
   const delta = logReview({ ...row, reviewedAt: '2026-12-07T10:15:00.000Z', diffSha: 'P3', deltaFiles: ['a.ts'], notShown: ['b.ts'] });
