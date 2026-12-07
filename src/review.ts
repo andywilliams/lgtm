@@ -151,7 +151,7 @@ export interface ReviewPromptInput {
     /** The ticket this change is meant to deliver, as a prompt block (see ticket.ts). */
     ticket?: string;
     /** Continue the loop's session instead of starting fresh; only what moved is sent. */
-    session?: { id: string; resume: boolean; round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[] } };
+    session?: { id: string; resume: boolean; round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[]; left?: string[] } };
   };
 }
 
@@ -312,7 +312,7 @@ If no issues found, respond with:
  * versions in context), the current diff, and the per-round instructions. The reviewer
  * is told this is a later round of the same change, so it judges the code as it is now.
  */
-export function buildResumePrompt(input: ReviewPromptInput & { round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[] } }): string {
+export function buildResumePrompt(input: ReviewPromptInput & { round: number; changedSinceLast: Record<string, string>; unchangedFiles: string[]; delta?: { files: string[]; carried: string[]; left?: string[] } }): string {
   const { prTitle, harshness, round, changedSinceLast, unchangedFiles, usageContext, delta } = input;
   const volatile = buildVolatileTail(input); // title, diff, harshness, scope, decided, output format
   const entries = Object.entries(changedSinceLast).sort(([a], [b]) => a.localeCompare(b));
@@ -337,7 +337,8 @@ export function buildResumePrompt(input: ReviewPromptInput & { round: number; ch
 The Diff below holds ONLY the ${delta.files.length} file(s) whose part of the change moved since your last review: ${delta.files.join(', ')}.
 Review those files as they are now, including how they now interact with the rest of the change, which you have already seen in this conversation. Re-raise any earlier finding on them that still applies; do not repeat one the current code no longer exhibits.
 Not moved since your last review, and not re-reviewed this round: ${delta.carried.join(', ')}. Your findings on them stand as raised; do not repeat them. Raise a NEW finding on one of them only when a moved file breaks it.
-
+${delta.left?.length ? `No longer part of the change at all: ${delta.left.join(', ')}. Disregard their earlier hunks in this conversation; nothing in the change still adds what they added.
+` : ''}
 `
     : '';
   return `# Review round ${round} of "${prTitle}" — the code has moved on since your last review

@@ -122,18 +122,21 @@ test('planSession can be told there is no configured model, by parameter (DWLF-2
   assert.match(changed.note ?? '', /full:cli-default, this round needs full:claude-fable-5-1/);
 });
 
-import { planDelta, diffSectionShas, deltaRoundsEnabled, DIFF_KEY_PREFIX } from './session.js';
+import { planDelta, diffSectionShas, deltaRoundsEnabled, roundFingerprints, roundRecord, DIFF_KEY_PREFIX } from './session.js';
 import { splitDiff } from './diffScope.js';
 
 const sec = (path: string, body: string) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n${body}\n`;
 const sections = (...pairs: [string, string][]) => splitDiff(pairs.map(([p, b]) => sec(p, b)).join(''));
+const brief = { harshness: 'medium', scope: 'the thing' };
+const prev = (s: ReturnType<typeof sections>, b = brief) => roundFingerprints(s, b);
 
-test('planDelta sends only the sections that moved, and carries the rest', () => {
-  const before = diffSectionShas(sections(['a.ts', '+a1'], ['b.ts', '+b1'], ['c.ts', '+c1']));
+test('planDelta sends only the sections that moved, carries the rest, and names files that left', () => {
+  const before = prev(sections(['a.ts', '+a1'], ['b.ts', '+b1'], ['c.ts', '+c1'], ['gone.ts', '+g']));
   const now = sections(['a.ts', '+a2'], ['b.ts', '+b1'], ['c.ts', '+c1'], ['d.ts', '+d1']);
-  const d = planDelta({ sections: now, priorShas: before, enabled: true });
+  const d = planDelta({ sections: now, priorShas: before, brief, enabled: true });
   assert.deepEqual(d?.files, ['a.ts', 'd.ts'], 'a moved section and a new file');
   assert.deepEqual(d?.carried, ['b.ts', 'c.ts']);
+  assert.deepEqual(d?.left, ['gone.ts']);
   assert.ok(d!.diff.includes('+a2') && d!.diff.includes('+d1'));
   assert.ok(!d!.diff.includes('+b1') && !d!.diff.includes('+c1'));
   assert.deepEqual(splitDiff(d!.diff).map((f) => f.path), ['a.ts', 'd.ts'], 'the delta is itself a well-formed diff');
@@ -141,20 +144,51 @@ test('planDelta sends only the sections that moved, and carries the rest', () =>
 
 test('planDelta falls back to a full round whenever a delta would mislead or save nothing', () => {
   const s = sections(['a.ts', '+a1'], ['b.ts', '+b1']);
-  const shas = diffSectionShas(s);
-  assert.equal(planDelta({ sections: s, priorShas: shas, enabled: false }), null, 'switched off');
-  assert.equal(planDelta({ sections: s, priorShas: { 'a.ts': 'x' }, enabled: true }), null, 'session never recorded diff fingerprints');
-  assert.equal(planDelta({ sections: s, priorShas: null, enabled: true }), null, 'no session');
-  assert.equal(planDelta({ sections: s, priorShas: shas, enabled: true }), null, 'nothing moved: a re-run reviews everything');
-  const allMoved = sections(['a.ts', '+a2'], ['b.ts', '+b2']);
-  assert.equal(planDelta({ sections: allMoved, priorShas: shas, enabled: true }), null, 'everything moved');
+  const shas = prev(s);
+  const moved = sections(['a.ts', '+a2'], ['b.ts', '+b1']);
+  assert.ok(planDelta({ sections: moved, priorShas: shas, brief, enabled: true }), 'control: one of two moved ⇒ delta');
+  assert.equal(planDelta({ sections: moved, priorShas: shas, brief, enabled: false }), null, 'switched off');
+  assert.equal(planDelta({ sections: moved, priorShas: { 'a.ts': 'x' }, brief, enabled: true }), null, 'no reviewed round recorded fingerprints');
+  assert.equal(planDelta({ sections: moved, priorShas: null, brief, enabled: true }), null, 'no session');
+  assert.equal(planDelta({ sections: s, priorShas: shas, brief, enabled: true }), null, 'nothing moved: a re-run reviews everything');
+  assert.equal(planDelta({ sections: sections(['a.ts', '+a2'], ['b.ts', '+b2']), priorShas: shas, brief, enabled: true }), null, 'everything moved');
+});
+
+test('a stricter brief or a new scope reviews everything; the auto-chill lowering harshness does not', () => {
+  const s = sections(['a.ts', '+a1'], ['b.ts', '+b1']);
+  const moved = sections(['a.ts', '+a2'], ['b.ts', '+b1']);
+  const shas = prev(s);
+  assert.equal(planDelta({ sections: moved, priorShas: shas, brief: { ...brief, harshness: 'pedantic' }, enabled: true }), null, 'stricter');
+  assert.equal(planDelta({ sections: moved, priorShas: shas, brief: { ...brief, scope: 'something else' }, enabled: true }), null, 'rescoped');
+  assert.ok(planDelta({ sections: moved, priorShas: shas, brief: { ...brief, harshness: 'chill' }, enabled: true }), 'gentler is fine');
+  const noBrief = Object.fromEntries(Object.entries(shas).filter(([k]) => k.startsWith(DIFF_KEY_PREFIX)));
+  assert.equal(planDelta({ sections: moved, priorShas: noBrief, brief, enabled: true }), null, 'a row without a brief cannot vouch for one');
+});
+
+test('roundRecord: a carried file is NOT_SHOWN and the row says it was a delta round; a full round says neither', () => {
+  const s = sections(['a.ts', '+a1'], ['b.ts', '+b1'], ['c.ts', '+c1']);
+  const d = planDelta({ sections: sections(['a.ts', '+a2'], ['b.ts', '+b1'], ['c.ts', '+c1']), priorShas: prev(s), brief, enabled: true })!;
+  const coverage = { filesReviewed: 3, diffChars: 999, filesInDiff: 4 };
+  const fp = { '@diff:a.ts': 'x' };
+  const r = roundRecord({ coverage, skipped: new Set(['gen.ts']), delta: d, contentShas: { 'a.ts': 'c' }, fingerprints: fp });
+  assert.deepEqual(r.notShown, ['gen.ts', 'b.ts', 'c.ts']);
+  assert.deepEqual(r.deltaFiles, ['a.ts']);
+  assert.deepEqual(r.fileShas, { 'a.ts': 'c', '@diff:a.ts': 'x' }, 'fingerprints recorded with the content shas');
+  assert.equal(r.coverage.filesReviewed, 1);
+  assert.equal(r.coverage.diffChars, d.diff.length, 'one scope per record');
+  assert.deepEqual(r.coverage.delta, { files: ['a.ts'], carried: ['b.ts', 'c.ts'], left: [] });
+  const full = roundRecord({ coverage, skipped: [], delta: null, contentShas: {}, fingerprints: fp });
+  assert.deepEqual(full.notShown, []);
+  assert.equal(full.deltaFiles, undefined);
+  assert.equal(full.coverage.delta, null);
+  assert.equal(full.coverage.filesReviewed, 3);
 });
 
 test('diff fingerprints in a session do not count as files changed since last round', () => {
-  const p = plan({ prior: prior({ fileShas: { [DIFF_KEY_PREFIX + 'a.ts']: 'x' } }), contents, ai: 'claude', choice: full });
+  const p = plan({ prior: prior({ fileShas: { [DIFF_KEY_PREFIX + 'a.ts']: 'x', '@brief:harshness': 'medium' } }), contents, ai: 'claude', choice: full });
   assert.equal(p.session?.resume, true);
-  assert.ok(!Object.keys(p.session!.changedSinceLast).some((k) => k.startsWith(DIFF_KEY_PREFIX)));
-  assert.ok(!p.session!.unchangedFiles.some((k) => k.startsWith(DIFF_KEY_PREFIX)));
+  assert.ok(!Object.keys(p.session!.changedSinceLast).some((k) => k.startsWith('@diff:') || k.startsWith('@brief:')));
+  assert.ok(!p.session!.unchangedFiles.some((k) => k.startsWith('@diff:') || k.startsWith('@brief:')));
 });
 
 test('--full-diff beats the environment; LGTM_DELTA_ROUNDS=off switches delta rounds off', () => {

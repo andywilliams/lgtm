@@ -114,27 +114,48 @@ export function planSession(input: {
 }
 
 /**
- * Delta re-rounds (item 4 of the big-PR work). A continued session already holds the
- * full diff it was shown on earlier rounds, so a later round sends only the diff
- * sections of files whose section moved since the last round that SUCCEEDED, and is
- * told to review just those. A file left out is "carried": its open findings stay open
- * through the same not-shown rule that keeps findings on --exclude'd files open
- * (DisposeOptions.notShown), so absence is never read as "fixed", and the STOP rule
- * still refuses while a BUG stands on one.
+ * Delta re-rounds (DWLF-1047). A continued session already holds the full diff it was
+ * shown on earlier rounds, so a later round sends only the diff sections of files whose
+ * section moved since the last round that REVIEWED, and is told to review just those. A
+ * file left out is "carried": its open findings stay open through the same not-shown rule
+ * that keeps findings on --exclude'd files open (DisposeOptions.notShown), so absence is
+ * never read as "fixed", and the STOP rule still refuses while a BUG stands on one.
  *
- * Each file's section is fingerprinted under `@diff:<path>` on every row. Which rows'
- * fingerprints COUNT is the log's call (loopContext): only rounds that reviewed, under
- * the current round key — a failed or salvaged round's files are offered again.
+ * Each row records the round's fingerprints: every diff section under `@diff:<path>`, and
+ * the brief it was reviewed under (`@brief:harshness`, `@brief:scope`). Which row's
+ * fingerprints COUNT is the log's call (loopContext): the latest row that reviewed, under
+ * the current round key, so a failed or salvaged round's files are offered again.
  */
 export const DIFF_KEY_PREFIX = '@diff:';
+export const BRIEF_KEY_PREFIX = '@brief:';
+
+/** A per-round fingerprint (diff section or brief), as opposed to a file's contents. */
+export function isRoundFingerprint(key: string): boolean {
+  return key.startsWith(DIFF_KEY_PREFIX) || key.startsWith(BRIEF_KEY_PREFIX);
+}
+
+const sha1 = (text: string) => createHash('sha1').update(text).digest('hex');
 
 export function diffSectionShas(sections: { path: string; text: string }[]): Record<string, string> {
   const shas: Record<string, string> = {};
   // Trailing newlines trimmed: splitDiff leaves the last section's final newline on it and
   // the others' off, so the same section would hash differently by position alone.
-  for (const s of sections) shas[DIFF_KEY_PREFIX + s.path] = createHash('sha1').update(s.text.replace(/\n+$/, '')).digest('hex');
+  for (const s of sections) shas[DIFF_KEY_PREFIX + s.path] = sha1(s.text.replace(/\n+$/, ''));
   return shas;
 }
+
+export interface ReviewBrief { harshness: string; scope?: string | null }
+
+export function briefShas(brief: ReviewBrief): Record<string, string> {
+  return { [BRIEF_KEY_PREFIX + 'harshness']: brief.harshness, [BRIEF_KEY_PREFIX + 'scope']: sha1(brief.scope ?? '') };
+}
+
+/** Every fingerprint a round's row records. */
+export function roundFingerprints(sections: { path: string; text: string }[], brief: ReviewBrief): Record<string, string> {
+  return { ...diffSectionShas(sections), ...briefShas(brief) };
+}
+
+const HARSHNESS_RANK: Record<string, number> = { chill: 0, medium: 1, pedantic: 2 };
 
 export interface DeltaPlan {
   /** The diff to send: only the sections that moved, joined exactly as splitDiff cut them. */
@@ -143,30 +164,41 @@ export interface DeltaPlan {
   files: string[];
   /** Files still in the diff whose section did not move: their findings carry, unread. */
   carried: string[];
+  /** Files in the last reviewed round's diff that are no longer part of the change. */
+  left: string[];
 }
 
 /**
  * The delta for a round, or null for a full round. Full when: delta rounds are off
- * (`LGTM_DELTA_ROUNDS=off` or --full-diff), the session never recorded diff
- * fingerprints (opened before this existed, so nothing says what it saw), nothing moved
- * (a re-run at another harshness or scope gets the whole diff, as before), or
- * everything moved (a delta would equal the diff).
+ * (`LGTM_DELTA_ROUNDS=off` or --full-diff), no reviewed round under this key recorded
+ * fingerprints, the brief got stricter or changed scope (the carried files never had that
+ * pass — the auto-chill lowering harshness is fine), nothing moved (a re-run at another
+ * harshness or scope gets the whole diff, as before), or everything moved.
  */
 export function planDelta(input: {
   sections: { path: string; text: string }[];
   priorShas: Record<string, string> | null | undefined;
+  brief: ReviewBrief;
   enabled: boolean;
 }): DeltaPlan | null {
-  const { sections, priorShas, enabled } = input;
-  if (!enabled || !priorShas || !Object.keys(priorShas).some((k) => k.startsWith(DIFF_KEY_PREFIX))) return null;
-  const now = diffSectionShas(sections);
-  const moved = sections.filter((s) => priorShas[DIFF_KEY_PREFIX + s.path] !== now[DIFF_KEY_PREFIX + s.path]);
+  const { sections, priorShas, brief, enabled } = input;
+  if (!enabled || !priorShas) return null;
+  const priorPaths = Object.keys(priorShas).filter((k) => k.startsWith(DIFF_KEY_PREFIX)).map((k) => k.slice(DIFF_KEY_PREFIX.length));
+  if (priorPaths.length === 0) return null;
+  const was = (k: string) => priorShas[BRIEF_KEY_PREFIX + k];
+  const now = briefShas(brief);
+  if (was('harshness') === undefined || was('scope') !== now[BRIEF_KEY_PREFIX + 'scope']) return null;
+  if ((HARSHNESS_RANK[brief.harshness] ?? 1) > (HARSHNESS_RANK[was('harshness')] ?? 1)) return null;
+  const shas = diffSectionShas(sections);
+  const moved = sections.filter((s) => priorShas[DIFF_KEY_PREFIX + s.path] !== shas[DIFF_KEY_PREFIX + s.path]);
   if (moved.length === 0 || moved.length === sections.length) return null;
   const movedPaths = new Set(moved.map((s) => s.path));
+  const present = new Set(sections.map((s) => s.path));
   return {
     diff: moved.map((s) => s.text).join('\n'),
     files: moved.map((s) => s.path),
     carried: sections.filter((s) => !movedPaths.has(s.path)).map((s) => s.path),
+    left: priorPaths.filter((p) => !present.has(p)).sort(),
   };
 }
 
@@ -176,3 +208,25 @@ export function deltaRoundsEnabled(fullDiffFlag: boolean | undefined, envValue =
   return (envValue ?? '').toLowerCase() !== 'off';
 }
 
+/**
+ * What a round's row and JSON say it read, from what the diff scope skipped and the delta
+ * (if the attempt that answered ran as one). Pure, so the safety property — a carried
+ * file is NOT_SHOWN, never silently judged by its absence — is pinned by a test.
+ */
+export function roundRecord<C extends { filesReviewed: number; diffChars: number }>(input: {
+  coverage: C;
+  skipped: Iterable<string>;
+  delta: DeltaPlan | null;
+  contentShas: Record<string, string>;
+  fingerprints: Record<string, string>;
+}): { notShown: string[]; deltaFiles: string[] | undefined; fileShas: Record<string, string>; coverage: C & { delta: { files: string[]; carried: string[]; left: string[] } | null } } {
+  const { coverage, skipped, delta, contentShas, fingerprints } = input;
+  return {
+    notShown: [...skipped, ...(delta?.carried ?? [])],
+    deltaFiles: delta?.files,
+    fileShas: { ...contentShas, ...fingerprints },
+    coverage: delta
+      ? { ...coverage, filesReviewed: delta.files.length, diffChars: delta.diff.length, delta: { files: delta.files, carried: delta.carried, left: delta.left } }
+      : { ...coverage, delta: null },
+  };
+}

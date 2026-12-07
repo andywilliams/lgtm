@@ -27,7 +27,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { takeUsage, promptTokens, setModelOverride, pickRoundModel, isModelId, mergeRoundUsage, emptyUsage, DEFAULT_LATE_MODEL, LATE_ROUND, type AIUsage, type RoundModelChoice } from './ai.js';
 import { reviewWithRecovery } from './recovery.js';
 import { verifyFindings, verifyModel, kept, dropped, type VerifyOutcome } from './verify.js';
-import { planSession, modelRoleOf, planDelta, diffSectionShas, deltaRoundsEnabled, type DeltaPlan } from './session.js';
+import { planSession, modelRoleOf, planDelta, roundFingerprints, deltaRoundsEnabled, roundRecord, type DeltaPlan } from './session.js';
 import { extractWriteIdentifiers, failedSearchRoots, fieldsFromHelpers, findReaders, formatReadersContext, mergeIdentifiers, readersSearchRan, searchRoots } from './readers.js';
 import { formatReviewCommentBody, isDuplicateComment } from './comments.js';
 import { savePendingReview, loadPendingReview, deletePendingReview, listPendingReviews } from './cache.js';
@@ -656,6 +656,9 @@ interface LoopState {
  * previous round's findings now that this round has run. Local rounds are logged too,
  * keyed on the branch, so a pre-PR loop is as visible as a PR one. Never throws.
  */
+/** The row-facing half of a round record. */
+const pickRecord = (r: ReturnType<typeof roundRecord>) => ({ fileShas: r.fileShas, notShown: r.notShown, deltaFiles: r.deltaFiles });
+
 function recordReviewMetrics(opts: {
   repo?: string;
   prNumber: number;
@@ -1016,19 +1019,18 @@ async function runReview(options: RunOptions): Promise<void> {
   // decides which rows' fingerprints count (reviewed, same round key).
 
   const diffSections = splitDiff(diff);
-  const reviewedDiffShas = diffSectionShas(diffSections);
+  const brief = { harshness, scope };
+  const fingerprints = roundFingerprints(diffSections, brief);
   const delta: DeltaPlan | null = sessionPlan?.resume
-    ? planDelta({ sections: diffSections, priorShas: policy?.session?.fileShas, enabled: deltaRoundsEnabled(fullDiff) })
+    ? planDelta({ sections: diffSections, priorShas: policy?.session?.fileShas, brief, enabled: deltaRoundsEnabled(fullDiff) })
     : null;
   // Whether the attempt that produced the result actually ran as the delta round: a
   // fresh-session fallback has nothing in context and is sent the whole diff.
   const deltaUsed: { current: DeltaPlan | null } = { current: null };
   // What the round READ, as one record: the diff scope's coverage plus, on a delta round,
   // the files reviewed and the files carried unread (DWLF-1047).
-  const roundCoverage = (): DiffCoverage => {
-    const d = deltaUsed.current;
-    return d ? { ...coverage, filesReviewed: d.files.length, delta: { files: d.files, carried: d.carried } } : { ...coverage, delta: null };
-  };
+  const record = () => roundRecord({ coverage, skipped: skippedPaths, delta: deltaUsed.current, contentShas: fileShas, fingerprints });
+  const roundCoverage = (): DiffCoverage => record().coverage;
   let choice: RoundModelChoice = plan.choice;
   if (plan.note) { if (auto) console.error(chalk.gray(plan.note)); else log(chalk.gray(plan.note)); }
   // The model is an argument of each attempt, not hidden state the ladder has to reset;
@@ -1070,7 +1072,8 @@ async function runReview(options: RunOptions): Promise<void> {
     if (auto) console.error(chalk.gray(line)); else log(chalk.gray(line));
   }
   if (delta) {
-    const line = `Δ  delta round: reviewing ${delta.files.length} of ${diffSections.length} file(s) that moved since the last round; ${delta.carried.length} carried with their findings open (--full-diff to review all)`;
+    const left = delta.left.length ? `; ${delta.left.length} left the change` : '';
+    const line = `Δ  delta round: reviewing ${delta.files.length} of ${diffSections.length} file(s) that moved since the last round; ${delta.carried.length} carried with their findings open${left} (--full-diff to review all)`;
     if (auto) console.error(chalk.gray(line)); else log(chalk.gray(line));
   }
   // The failed attempt's model choice is passed in, not closed over: the recovery ladder
@@ -1079,7 +1082,7 @@ async function runReview(options: RunOptions): Promise<void> {
     repo, prNumber, diff, expanded, relatedFiles, ai, local,
     filesReviewed: () => changedFilesOf().length, harshness, comments: [], decided,
     branch: local ? undefined : pr.headRef, scope, overrideReason, diffLines, modelChoice: attempted, failed: why,
-    sessionId: sessionUsed.current?.id, fileShas: { ...fileShas, ...reviewedDiffShas }, modelRole: modelRoleOf(attempted),
+    sessionId: sessionUsed.current?.id, fileShas: record().fileShas, modelRole: modelRoleOf(attempted),
     notShown: [...skippedPaths],
   });
   let result: Awaited<ReturnType<typeof review>>;
@@ -1160,10 +1163,8 @@ async function runReview(options: RunOptions): Promise<void> {
     // re-raised and then refuted would read as FIXED.
     filesReviewed: () => changedFilesOf().length, harshness, comments: result.comments, decided, recovered: result.recovered,
     branch: local ? undefined : pr.headRef, scope, overrideReason, diffLines, modelChoice: choice,
-    sessionId: sessionUsed.current?.id, fileShas: { ...fileShas, ...reviewedDiffShas }, modelRole: modelRoleOf(choice),
     // Carried files were not read this round: their findings stay open, like skipped ones.
-    notShown: [...skippedPaths, ...(deltaUsed.current?.carried ?? [])],
-    deltaFiles: deltaUsed.current?.files,
+    sessionId: sessionUsed.current?.id, ...pickRecord(record()), modelRole: modelRoleOf(choice),
     usage: mergeRoundUsage(reviewUsage, verifyUsage),
     verify: verifyOutcome ? { model: verifyOutcome.model, usage: verifyUsage, failed: verifyOutcome.failed } : undefined,
     ticket: { ref: ticket.ref, present: Boolean(ticket.block) },

@@ -636,6 +636,11 @@ test('delta rounds (DWLF-1047): only reviewed rounds under this key say which fi
   assert.equal(shas[D('a.ts')], 'a1', 'a failed round\'s files are offered again');
   assert.equal(shas[D('b.ts')], 'b1', 'a salvaged round\'s files are offered again');
 
+  // Fingerprints come from the latest reviewed row ONLY: b.ts left the change in this round,
+  // so if it comes back identical it must not match round 1's fingerprint and be carried.
+  logReview({ ...row, reviewedAt: '2026-12-07T10:12:00.000Z', diffSha: 'P2b', fileShas: { [D('a.ts')]: 'a2' } });
+  assert.deepEqual(Object.keys(loopContext(repo, 'pr:9', 'feat/d').session!.fileShas).filter((k) => k.startsWith('@diff:')), [D('a.ts')], 'no stale b.ts fingerprint');
+
   // A delta round that raised nothing is clean but not "empty": it was told not to repeat itself on what it carried.
   const delta = logReview({ ...row, reviewedAt: '2026-12-07T10:15:00.000Z', diffSha: 'P3', deltaFiles: ['a.ts'], notShown: ['b.ts'] });
   logFindings(delta.id, repo, 'pr:9', delta.round!, []);

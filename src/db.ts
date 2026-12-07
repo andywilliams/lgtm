@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import fs from 'fs';
 import { promptTokens, type AIUsage } from './ai.js';
-import { DIFF_KEY_PREFIX } from './session.js';
+import { isRoundFingerprint } from './session.js';
 import type { ReviewComment, DecidedFinding, Severity } from './types.js';
 
 // Store in ~/.lgtm/reviews.db (LGTM_DB_PATH overrides — used by tests, and by anyone
@@ -292,18 +292,25 @@ export function loopContext(repo: string, roundKey: string, branch?: string): { 
   const sessionRow = [...run].reverse().find((r) => r.session_id);
   let session: LoopSession | null = null;
   if (sessionRow?.session_id) {
-    // Diff-section fingerprints (`@diff:<path>`, DWLF-1047) say which files a delta round may
-    // CARRY, so they count only from rounds that actually reviewed: not failed, not salvaged
-    // (its findings may be missing their tail), and under THIS round key — the PR's first
-    // round is the first that can post, so it never carries files only a --local round read.
+    // Content shas accumulate across the session's rounds. Round fingerprints (`@diff:<path>`,
+    // `@brief:*`, DWLF-1047) say which files a delta round may CARRY, so they come from ONE
+    // row — the latest that actually reviewed: not failed, not salvaged (its findings may be
+    // missing their tail), under THIS round key (the PR's first round is the first that can
+    // post, so it never carries files only a --local round read). Never merged across rows:
+    // a file that left the change and came back would otherwise match a stale fingerprint
+    // and be carried although its findings were disposed while it was out.
     const fileShas: Record<string, string> = {};
+    let fingerprints: Record<string, string> = {};
     for (const r of run) {
       if (r.session_id !== sessionRow.session_id || !r.file_shas) continue;
       let shas: Record<string, string>;
       try { shas = JSON.parse(r.file_shas); } catch { continue; /* ignore a bad row */ }
-      const reviewedHere = !r.failed && !r.recovered && r.round_key === roundKey;
-      for (const [k, v] of Object.entries(shas)) if (reviewedHere || !k.startsWith(DIFF_KEY_PREFIX)) fileShas[k] = v;
+      for (const [k, v] of Object.entries(shas)) if (!isRoundFingerprint(k)) fileShas[k] = v;
+      if (!r.failed && !r.recovered && r.round_key === roundKey) {
+        fingerprints = Object.fromEntries(Object.entries(shas).filter(([k]) => isRoundFingerprint(k)));
+      }
     }
+    Object.assign(fileShas, fingerprints);
     const modelRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_id);
     const roleRow = [...run].reverse().find((r) => r.session_id === sessionRow.session_id && r.model_role);
     // No role recorded (a row from before the column existed) ⇒ null; planSession then

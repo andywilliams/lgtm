@@ -121,6 +121,9 @@ test('a delta round names what moved and what carries, before the diff; no delta
   assert.ok(p.includes('not re-reviewed this round: src/a.ts, src/b.ts'));
   assert.ok(p.includes('+moved only'));
   assert.ok(p.indexOf('## This round reviews only what moved') < p.indexOf('## Diff'));
+  assert.ok(!p.includes('No longer part of the change'), 'nothing left, nothing said');
+  const left = buildResumePrompt({ ...base, round: 3, changedSinceLast: {}, unchangedFiles: [], delta: { files: ['src/z.ts'], carried: ['src/a.ts'], left: ['src/old.ts'] } });
+  assert.ok(left.includes('No longer part of the change at all: src/old.ts'));
   const plain = buildResumePrompt({ ...base, round: 3, changedSinceLast: {}, unchangedFiles: [] });
   assert.ok(!plain.includes('reviews only what moved'));
 });
