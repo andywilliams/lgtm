@@ -52,6 +52,8 @@ export interface ReviewLog {
   verify?: { model?: string; measured: boolean; costUsd: number | null; tokens: number | null; failed?: string };
   /** The ticket the round was judged against, and whether its text reached the reviewer. */
   ticket?: { ref: number | null; present: boolean };
+  /** Files the round did not read (skipped whole by the diff scope, DWLF-1046). */
+  notShown?: string[];
 }
 
 // Columns added after the table was first created. Each is applied once, by name,
@@ -129,6 +131,10 @@ const REVIEW_COLUMNS: [string, string][] = [
   // half-shipped tickets get caught before merge, has no query behind it.
   ['ticket_ref', 'INTEGER'],
   ['ticket_present', 'INTEGER'],
+  // Files the round skipped whole (--exclude / .gitattributes, DWLF-1046), as a JSON array.
+  // Stored, not just used in-process: every reader of the stopping rule (`lgtm rounds`, the
+  // budget refusal) must know the latest round never read the file an open BUG is on.
+  ['not_shown', 'TEXT'],
 ];
 
 /**
@@ -380,13 +386,14 @@ interface RunRow {
   verify_model: string | null;
   verify_cost_usd: number | null;
   verify_failed: string | null;
+  not_shown: string | null;
 }
 
 /** Every round under the keys, oldest first. */
 function roundsFor(db: Database.Database, repo: string, keys: string[]): RunRow[] {
   const marks = keys.map(() => '?').join(', ');
   return db.prepare(
-    `SELECT id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
+    `SELECT id, round_key, round, reviewed_at, harshness, cost_usd, prompt_tokens, diff_sha, recovered, scope, diff_lines, model_id, failed, session_id, file_shas, model_role, context_tokens, sent_tokens, output_tokens, verify_ran, verify_model, verify_cost_usd, verify_failed, not_shown FROM reviews WHERE repo = ? AND round_key IN (${marks}) AND round IS NOT NULL ORDER BY reviewed_at, id`
   ).all(repo, ...keys) as RunRow[];
 }
 
@@ -428,9 +435,9 @@ export function logReview(data: ReviewLog): { id: number; round: number | null }
       prompt_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, cost_usd, duration_ms, model_id, usage_source,
       mode, round_key, round, harshness, diff_sha, branch, scope, override_reason, recovered, diff_lines, model_reason, failed, session_id, file_shas, model_role, context_tokens, sent_tokens,
       verify_ran, verify_rules, verify_model, verify_cost_usd, verify_tokens, verify_failed,
-      ticket_ref, ticket_present
+      ticket_ref, ticket_present, not_shown
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const write = db.transaction((): { id: number; round: number | null } => {
     const round = data.round ?? (data.roundKey ? nextRoundIn(db, data.repo, data.roundKey) : null);
@@ -478,7 +485,8 @@ export function logReview(data: ReviewLog): { id: number; round: number | null }
     data.verify?.tokens ?? null,
     data.verify?.failed ?? null,
     data.ticket?.ref ?? null,
-    data.ticket ? (data.ticket.present ? 1 : 0) : null
+    data.ticket ? (data.ticket.present ? 1 : 0) : null,
+    data.notShown && data.notShown.length > 0 ? JSON.stringify(data.notShown) : null
     );
     return { id: Number(result.lastInsertRowid), round };
   });
@@ -564,7 +572,15 @@ export interface StopAdvice {
  * could verify (and a re-run on the same diff would not count as a round anyway).
  * A re-run on the same diff or a salvaged round is never a clean round.
  */
-export function stopAdvice(round: number, lastBugRound: number | null, clean: number, lastRoundEmpty = false): StopAdvice {
+export function stopAdvice(round: number, lastBugRound: number | null, clean: number, lastRoundEmpty = false, openUnread: string[] = []): StopAdvice {
+  // A round that never read the file an open BUG/SECURITY is on cannot have verified it:
+  // its silence there is absence, not a clean bill (DWLF-1046). No STOP on that evidence.
+  if (openUnread.length > 0) {
+    return {
+      stop: false,
+      reason: `round ${round} did not read ${openUnread.length === 1 ? openUnread[0] : `${openUnread.length} files`} where a BUG/SECURITY is still open (${openUnread.join(', ')}) — review with ${openUnread.length === 1 ? 'it' : 'them'} in scope before stopping`,
+    };
+  }
   if (lastRoundEmpty && clean >= 1) {
     return { stop: true, reason: `round ${round} found nothing — stop; there is nothing left to verify` };
   }
@@ -601,6 +617,12 @@ export interface DisposeOptions {
    * last local round could never be settled and the PR loop would never read as clean.
    */
   branch?: string;
+  /**
+   * Files this round did NOT read — skipped whole by --exclude or .gitattributes (DWLF-1046).
+   * A round is silent about a file it was never shown, so an earlier finding there stays
+   * open: absence from an unread file is not a fix.
+   */
+  notShown?: string[];
 }
 
 /**
@@ -619,6 +641,7 @@ export function disposePreviousRound(
   options: DisposeOptions = {}
 ): DispositionSummary | null {
   const { decided = [], harshness: currentHarshness, diffSha, recovered, branch } = options;
+  const unread = new Set(options.notShown ?? []);
   const keys = roundKey.startsWith('pr:') && branch ? [roundKey, `local:${branch}`] : [roundKey];
   // A PR's first round still judges the branch's local rounds; only a loop with nothing before it has nothing to judge.
   if (recovered || (round <= 1 && keys.length === 1)) return null;
@@ -690,6 +713,7 @@ export function disposePreviousRound(
         disposition = 'dismissed';
         reason = dismissed;
       } else if (unchanged) continue; // absent on identical code: still open
+      else if (unread.has(f.file)) continue; // absent from a file this round never read: still open
       else {
         const silence = silenceMeans(f.severity, f.harshness, f.confidence);
         if (silence === 'open') continue;
@@ -757,6 +781,10 @@ export interface LoopSummary {
   lastDiffLines: number | null;
   /** BUG/SECURITY findings in the run not yet disposed — fixes no later round has verified. */
   openBugs: number;
+  /** The files those open BUG/SECURITY findings are on. */
+  openBugFiles: string[];
+  /** Of those, the files the latest round did NOT read — pass to stopAdvice, which then never says STOP. */
+  openUnreadFiles: string[];
   totalCostUsd: number;
 }
 
@@ -781,8 +809,8 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
   const marks = keys.map(() => '?').join(', ');
   const reviews = roundsFor(db, repo, keys);
   const findings = db.prepare(
-    `SELECT round_key, round, severity, disposition, kind, confidence, verdict, dropped FROM findings WHERE repo = ? AND round_key IN (${marks})`
-  ).all(repo, ...keys) as { round_key: string; round: number; severity: Severity; disposition: Disposition | null; kind: string | null; confidence: string | null; verdict: string | null; dropped: number | null }[];
+    `SELECT round_key, round, severity, disposition, kind, confidence, verdict, dropped, file FROM findings WHERE repo = ? AND round_key IN (${marks})`
+  ).all(repo, ...keys) as { round_key: string; round: number; severity: Severity; disposition: Disposition | null; kind: string | null; confidence: string | null; verdict: string | null; dropped: number | null; file: string }[];
   const inRun = new Set<string>();
   db.close();
 
@@ -834,9 +862,17 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
   // judge (salvaged, or the same diff as the round before) is skipped, not counted.
   const run = runOf(reviews);
   for (const r of run) inRun.add(`${r.round_key}#${r.round}`);
-  const openBugs = findings.filter(
+  const open = findings.filter(
     (f) => inRun.has(`${f.round_key}#${f.round}`) && f.disposition === null && !f.dropped && (f.severity === 'BUG' || f.severity === 'SECURITY')
-  ).length;
+  );
+  const openBugs = open.length;
+  const openBugFiles = [...new Set(open.map((f) => f.file))].sort();
+  // Of those, the ones the latest round that REVIEWED never read — it cannot have verified
+  // them. A failed row reviewed nothing, so it neither clears nor sets the guard.
+  const lastReviewed = [...run].reverse().find((r) => !r.failed);
+  let lastUnread: string[] = [];
+  try { lastUnread = JSON.parse(lastReviewed?.not_shown ?? '[]'); } catch { /* unreadable ⇒ none known */ }
+  const openUnreadFiles = openBugFiles.filter((f) => lastUnread.includes(f));
   const judging = (i: number) => {
     const r = run[i];
     if (r.failed || r.recovered) return false;
@@ -863,6 +899,8 @@ export function getLoopSummary(repo: string, roundKey: string, branch?: string):
     lastRoundEmpty,
     lastDiffLines: lastIdx >= 0 ? run[lastIdx].diff_lines : null,
     openBugs,
+    openBugFiles,
+    openUnreadFiles,
     totalCostUsd: rounds.reduce((s, r) => s + (r.costUsd ?? 0), 0),
   };
 }
